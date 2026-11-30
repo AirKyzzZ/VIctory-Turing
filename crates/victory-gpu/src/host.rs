@@ -912,6 +912,9 @@ fn sweep() {
         crate::resource::let_go_idle();
         reclaimed_request = true;
     }
+    // Slot eviction chosen off this thread since the last sweep: carried out
+    // here, at every submission's sweep (`VICTORY_SLOT_EVICT_ASIDE`).
+    crate::resource::slot_evict_ready();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -925,6 +928,8 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    // (Every sweep: the send memory in use lately, which its trim keeps.)
+    send::tick();
     let pressured = crate::residency::pressured();
     if pressured {
         if idle_reclaim() {
@@ -959,12 +964,18 @@ fn memory_now(video: Option<[u64; 4]>) {
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     let [budget, used, _, shared] = video.unwrap_or_default();
+    let breakdown = if std::env::var_os("VICTORY_CARD_BREAKDOWN").is_some() {
+        format!("; {}", crate::resource::breakdown())
+    } else {
+        String::new()
+    };
     tracing::info!(
-        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use",
+        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use{}",
         c.PagefileUsage >> 20,
         used >> 20,
         budget >> 20,
-        shared >> 20
+        shared >> 20,
+        breakdown
     );
 }
 
@@ -20322,7 +20333,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             seed.list.SetComputeRootShaderResourceView(1, shadow_buf.GetGPUVirtualAddress());
             seed.list.SetComputeRootUnorderedAccessView(2, before_buf.GetGPUVirtualAddress());
             seed.list.SetComputeRootUnorderedAccessView(3, differs_buf.GetGPUVirtualAddress());
-            card_pass(&seed.list, &span, 128 * 1024, 0, 0);
+            card_pass(&seed.list, &span, 128 * 1024, 0, 0, [0; 3]);
         }
         seed.close();
 
@@ -20348,7 +20359,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             check.list.SetComputeRootShaderResourceView(1, shadow_buf.GetGPUVirtualAddress());
             check.list.SetComputeRootUnorderedAccessView(2, before_buf.GetGPUVirtualAddress());
             check.list.SetComputeRootUnorderedAccessView(3, differs_buf.GetGPUVirtualAddress());
-            card_pass(&check.list, &span, 128 * 1024, 0, 1);
+            card_pass(&check.list, &span, 128 * 1024, 0, 1, [0; 3]);
         }
         check.close();
 
