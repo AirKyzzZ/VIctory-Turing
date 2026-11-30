@@ -63,7 +63,18 @@ const K64: u64 = 64 << 10;
 
 /// The ported memory lies below this: the title's graphics memory for
 /// 32-bit addresses, which only that heap is.
-const LOW: u64 = 1 << 32;
+const LOW_DEFAULT: u64 = 1 << 32;
+
+/// The highest address ported: `VICTORY_PORT_LIMIT_GB` (4 unless given) puts
+/// title memory above the 32-bit graphics heap in place too (RTX 3050 Laptop
+/// 4 GB, 16 GB: 77 regions, 681 MB in place against 1 region, 185 MB;
+/// ImTaneax/VIctory-RTX3050-4gb, GPL-3.0).
+fn low() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_PORT_LIMIT_GB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(LOW_DEFAULT, |gb| gb << 30)
+    })
+}
 
 /// The most bytes of one region: its pages are locked into the PC's memory
 /// while the heap stands.
@@ -145,7 +156,7 @@ static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
 /// memory.
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+    on() && at.checked_add(len).is_some_and(|end| end <= low() && len > 0)
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
@@ -222,8 +233,8 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     // The whole stretch, kept to what may be ported: the next buffer in it
     // finds the region made.
     let (mut first, mut bytes, mut offset) = (stretch.first as u64, stretch.bytes as u64, stretch.offset);
-    if first < LOW && first + bytes > LOW {
-        bytes = LOW.saturating_sub(first);
+    if first < low() && first + bytes > low() {
+        bytes = low().saturating_sub(first);
     }
     if bytes > MOST {
         // Only what was asked for.
@@ -361,7 +372,7 @@ mod tests {
         if !on() {
             assert!(!wanted(0x3431_0000, 0x1000));
         }
-        let low = |at: u64, len: u64| at.checked_add(len).is_some_and(|end| end <= LOW && len > 0);
+        let low = |at: u64, len: u64| at.checked_add(len).is_some_and(|end| end <= low() && len > 0);
         assert!(low(0x34e1_0000, 0xae0_0000));
         assert!(!low(0xffff_0000, 0x2_0000));
         assert!(!low(0x000e_1c80_0000, 0x1000));
