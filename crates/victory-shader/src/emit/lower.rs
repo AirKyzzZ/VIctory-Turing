@@ -1035,15 +1035,17 @@ enum LegacyForm {
 /// (`VICTORY_LEGACY_MUL`): `bounded`, the RDNA host's form (a plain product
 /// where neither factor can be an infinity or no number against a zero of the
 /// other, a zero then possibly of the other sign); `data`, the same where the
-/// title's data is finite ([`Module::finite_data`]); `ieee`, a plain product
-/// always (0 x inf is NaN); unset, both factors tested for zero.
+/// title's data is finite ([`Module::finite_data`]), the default; `ieee`, a
+/// plain product always (0 x inf is NaN); `exact`, both factors tested for
+/// zero. RTX 2060, open world: the title's GPU work 78.4 ms a frame exact, 74.8
+/// data, 71.5 ieee (runs T26, T30, T29, 2026-12-01).
 fn legacy_form() -> LegacyForm {
     static FORM: std::sync::OnceLock<LegacyForm> = std::sync::OnceLock::new();
     *FORM.get_or_init(|| match std::env::var("VICTORY_LEGACY_MUL").as_deref().map(str::trim) {
         Ok("bounded") => LegacyForm::Bounded,
         Ok("ieee") => LegacyForm::Ieee,
-        Ok("data") => LegacyForm::Data,
-        _ => LegacyForm::Exact,
+        Ok("exact") => LegacyForm::Exact,
+        _ => LegacyForm::Data,
     })
 }
 
