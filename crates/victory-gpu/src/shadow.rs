@@ -8837,7 +8837,9 @@ pub(crate) fn changes() -> u64 {
 }
 
 /// Answers a thread remembers.
-const FOUND_MOST: usize = 1024;
+/// (A frame names some ten thousand views; at 1,024 the answers pushed each
+/// other out before they were asked again.)
+const FOUND_MOST: usize = 1 << 14;
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
@@ -8858,7 +8860,7 @@ fn quick_find() -> bool {
 
 fn found_at(address: u64, len: u64) -> usize {
     let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 54) as usize % FOUND_MOST
+    (h >> (64 - FOUND_MOST.trailing_zeros())) as usize
 }
 
 /// Changes to [`BUFFERS`] by 2 MiB cell of the address space (hashed): an
