@@ -5831,6 +5831,378 @@ mod shown_tests {
     }
 }
 
+/// `VICTORY_COPY_EVICT=1` (off unless asked for): under the pressure
+/// [`let_go_shown`] answers to, host copies of title buffers the title keeps
+/// but nothing asked for in [`COPY_IDLE_MS`] and [`COPY_IDLE_FRAMES`] are let
+/// go ([`let_go_idle_copies`]); the next ask makes a new copy, which takes
+/// what it is asked for from title memory before it is read, as every new
+/// copy does. Before, only [`unregister`] let go of them: on a scripted
+/// 15-minute route through new areas on an RTX 2060 6 GB / 16 GB PC they went
+/// from 1 (174 MB) to 10,063 (5,117 MB), the process's private bytes from 5.7
+/// to 20.9 GB and the PC's free memory from 9.9 to 0.6 GB, and every freeze of
+/// seconds came with heavy paging (2026-12-01, ab-T58).
+/// `VICTORY_L0_SLOT_EVICT`, which does this for windows outside buffers, found
+/// 24 of them (6 MB) in the same run.
+///
+/// shortcut: only copies with one side, in the PC's memory, that shaders were
+/// never declared to write ([`copy_evictable`]). Copies in the card's memory,
+/// in place or mapped on the card, and every copy shaders write, stay until
+/// the title lets go of the buffer.
+fn copy_evict() -> bool {
+    crate::asked_for!("VICTORY_COPY_EVICT")
+}
+
+/// How long nothing asked for a copy [`let_go_idle_copies`] lets go, at
+/// least: both.
+const COPY_IDLE_MS: u64 = 5_000;
+const COPY_IDLE_FRAMES: u64 = 60;
+
+/// [`copy_evict`]: a title buffer's copy was asked for now ([`lookup_buffer`],
+/// [`peek`], [`heap_used`]). Without it a buffer's copy keeps the moment it
+/// was made.
+fn touched(shadow: &Shadow) {
+    if !copy_evict() {
+        return;
+    }
+    let now = crate::host::moment();
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+}
+
+/// Whether [`let_go_idle_copies`] may let `s` go once nothing but the table
+/// holds it: a title buffer's copy with one side, in the PC's memory, that
+/// shaders were never declared to write (title memory then has all it holds),
+/// with nothing of a submission pending or landing in it.
+fn copy_evictable(s: &Shadow) -> bool {
+    !s.window
+        && s.card.is_none()
+        && !s.mapped
+        && s.place.is_none()
+        && !s.written()
+        && !s.stores_kept()
+        && !s.taken_over.load(Ordering::Relaxed)
+        && !s.has_pending.load(Ordering::Relaxed)
+        && !s.landing.load(Ordering::Relaxed)
+}
+
+/// Tenths of a second from `moment` ([`crate::host::moment`]) to now.
+fn tenths_since(moment: u64) -> u64 {
+    (crate::host::moment() & 0xffff_ffff).saturating_sub(moment & 0xffff_ffff)
+}
+
+/// Of idle copies (key, tenths of a second since they were asked for, bytes),
+/// those [`let_go_idle_copies`] lets go to cover `need`: the longest idle
+/// first, to the second, and of those the largest.
+fn copy_victims<K: Copy>(mut copies: Vec<(K, u64, u64)>, need: u64) -> Vec<K> {
+    copies.sort_by_key(|&(_, tenths, bytes)| (std::cmp::Reverse(tenths / 10), std::cmp::Reverse(bytes)));
+    let mut sum = 0u64;
+    let mut out = Vec::new();
+    for (key, _, bytes) in copies {
+        if sum >= need {
+            break;
+        }
+        sum = sum.saturating_add(bytes);
+        out.push(key);
+    }
+    out
+}
+
+/// Since the start: copies [`let_go_idle_copies`] let go and their bytes,
+/// descriptor slots it put back to null, the copies only they kept, idle
+/// copies passed over because something held them, and copies made again
+/// after being let go, of them within 2 s.
+static COPIES_LET_GO: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The first five of [`COPIES_LET_GO`] since the last line
+/// [`let_go_idle_copies`] wrote.
+static COPIES_LET_GO_LATELY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The title buffers (start, resource) whose copies [`let_go_idle_copies`] let
+/// go in the last minute, and when (`crate::host::now_ms`).
+static COPIES_GONE: Mutex<BTreeMap<(u64, usize), u64>> = Mutex::new(BTreeMap::new());
+
+/// [`copy_evict`]: the copy of title buffer `key` is being made; counted in
+/// [`COPIES_LET_GO`] if one was let go.
+fn copy_made(key: (u64, usize)) {
+    if !copy_evict() {
+        return;
+    }
+    let Some(at) = COPIES_GONE.lock().unwrap_or_else(|e| e.into_inner()).remove(&key) else {
+        return;
+    };
+    COPIES_LET_GO[5].fetch_add(1, Ordering::Relaxed);
+    if crate::host::now_ms().saturating_sub(at) <= 2_000 {
+        COPIES_LET_GO[6].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// What [`let_go_copies_in`] did.
+#[derive(Debug, Default)]
+struct CopySweep {
+    /// Copies let go, and their bytes.
+    went: u64,
+    bytes: u64,
+    /// Slots put back to null, the copies only they kept, those copies' bytes.
+    slots: u64,
+    shown: u64,
+    shown_bytes: u64,
+    /// Idle copies something other than the table and title slots held.
+    held: u64,
+    /// Idle copies it could let go.
+    candidates: u64,
+}
+
+/// [`let_go_idle_copies`] over the title buffers that begin in `within`. Of
+/// the copies [`copy_evictable`] whose last ask `idle` says is long enough
+/// ago, the [`copy_victims`] of `need` among those
+/// - only the table holds (no list, pass or submission, and no descriptor
+///   slot: a slot keeps the buffer it shows, `HostHeap::kept`): out of the
+///   table under its lock, held by nothing then (which [`found`] checks
+///   against [`BUFFERS_CHANGED`]), and retired;
+/// - only the table and title slots no draw's table showed after frame
+///   `cutoff` keep ([`crate::descriptor::evictable_window_slots`]): those
+///   slots back to null, as `VICTORY_L0_SLOT_EVICT` does for windows, and the
+///   next sweep lets the copy go if nothing asked for it meanwhile. A copy a
+///   slot that shaders pick by index shows stays: no draw makes such a slot
+///   again before a shader reads it.
+fn let_go_copies_in(within: std::ops::Range<u64>, need: u64, idle: &dyn Fn(u64) -> bool, frame: u64, cutoff: u64) -> CopySweep {
+    let mut out = CopySweep::default();
+    // (key, host buffer, tenths since asked for, bytes, only the table holds it)
+    let mut idle_copies: Vec<((u64, usize), usize, u64, u64, bool)> = Vec::new();
+    {
+        let state = buffers_read();
+        for (&key, entry) in state.map.range((within.start, 0)..(within.end, 0)) {
+            let Some(s) = &entry.shadow else { continue };
+            let used = s.used.load(Ordering::Relaxed);
+            if !copy_evictable(s) || !idle(used) {
+                continue;
+            }
+            if Arc::strong_count(s) > 1 {
+                out.held += 1;
+                continue;
+            }
+            let raw = windows::core::Interface::as_raw(&s.buffer) as usize;
+            idle_copies.push((key, raw, tenths_since(used), s.len, crate::host::references(&s.buffer) == 1));
+        }
+    }
+    if idle_copies.is_empty() {
+        return out;
+    }
+    let raws: std::collections::HashSet<usize> = idle_copies.iter().filter(|c| !c.4).map(|c| c.1).collect();
+    let mut slots = if raws.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        crate::descriptor::evictable_window_slots(&raws, frame, cutoff)
+    };
+    slots.retain(|_, (_, indexed)| !*indexed);
+    let candidates: Vec<(usize, u64, u64)> = idle_copies
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.4 || slots.contains_key(&c.1))
+        .map(|(i, c)| (i, c.2, c.3))
+        .collect();
+    out.held += (idle_copies.len() - candidates.len()) as u64;
+    out.candidates = candidates.len() as u64;
+    let (alone, shown): (Vec<usize>, Vec<usize>) =
+        copy_victims(candidates, need).into_iter().partition(|&i| idle_copies[i].4);
+    if !alone.is_empty() {
+        let gone: Vec<((u64, usize), Arc<Shadow>)> = {
+            let mut state = buffers();
+            // Against `found`'s fence: it sees the change counted, or this sees the copy held.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            alone
+                .iter()
+                .filter_map(|&i| {
+                    let key = idle_copies[i].0;
+                    let entry = state.map.get_mut(&key)?;
+                    let s = entry.shadow.as_ref()?;
+                    let free = copy_evictable(s)
+                        && idle(s.used.load(Ordering::Relaxed))
+                        && Arc::strong_count(s) == 1
+                        && crate::host::references(&s.buffer) == 1;
+                    free.then(|| entry.shadow.take()).flatten().map(|s| (key, s))
+                })
+                .collect()
+        };
+        out.held += (alone.len() - gone.len()) as u64;
+        let now = crate::host::now_ms();
+        {
+            let mut map = COPIES_GONE.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, at| now.saturating_sub(*at) < 60_000);
+            map.extend(gone.iter().map(|(key, _)| (*key, now)));
+        }
+        for (_, shadow) in gone {
+            out.went += 1;
+            out.bytes += shadow.len;
+            crate::host::retire(shadow);
+        }
+    }
+    for i in shown {
+        let raw = idle_copies[i].1;
+        let Some((of, _)) = slots.remove(&raw) else { continue };
+        let n = crate::descriptor::evict_window_slots(raw, &of);
+        out.slots += n;
+        if n == of.len() as u64 {
+            out.shown += 1;
+            out.shown_bytes += idle_copies[i].3;
+        }
+    }
+    out
+}
+
+/// [`copy_evict`], once a second from the sweep, after [`let_go_idle`], with
+/// `Host::video_memory`'s numbers: as much as [`let_go_shown`] aims at
+/// ([`shown_to_let_go`]), out of idle copies of title buffers
+/// ([`let_go_copies_in`]). A line every 5 s while there is pressure.
+pub(crate) fn let_go_idle_copies(video: Option<[u64; 4]>) {
+    if !copy_evict() {
+        return;
+    }
+    let now_ms = crate::host::now_ms();
+    let frame = crate::frame::current();
+    let cutoff = crate::resource::record_frame_ring(frame, now_ms, COPY_IDLE_MS);
+    let shared = video.map(|[_, _, budget, used]| (budget, used));
+    let host_pressured = crate::residency::pressured();
+    let need = shown_to_let_go(shared, crate::residency::shared_pressured(), host_pressured);
+    let (true, Some(cutoff)) = (need > 0, cutoff) else {
+        return;
+    };
+    let idle = |used: u64| crate::host::long_ago(used, COPY_IDLE_MS, COPY_IDLE_FRAMES);
+    let this = let_go_copies_in(0..u64::MAX, need, &idle, frame, cutoff);
+    let add = [this.went, this.bytes, this.slots, this.shown, this.held];
+    let all: [u64; 5] = std::array::from_fn(|i| {
+        COPIES_LET_GO_LATELY[i].fetch_add(add[i], Ordering::Relaxed);
+        COPIES_LET_GO[i].fetch_add(add[i], Ordering::Relaxed) + add[i]
+    });
+    static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+    let last = LAST_LOG.load(Ordering::Relaxed);
+    if now_ms < last + 5_000 || LAST_LOG.compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let lately: [u64; 5] = std::array::from_fn(|i| COPIES_LET_GO_LATELY[i].swap(0, Ordering::Relaxed));
+    tracing::info!(
+        copies = lately[0],
+        mib = lately[1] >> 20,
+        slots = lately[2],
+        slot_copies = lately[3],
+        held = lately[4],
+        candidates = this.candidates,
+        need_mib = need >> 20,
+        host_pressured,
+        shared_used_mib = shared.map_or(0, |(_, used)| used >> 20),
+        shared_budget_mib = shared.map_or(0, |(budget, _)| budget >> 20),
+        all_copies = all[0],
+        all_mib = all[1] >> 20,
+        all_slots = all[2],
+        all_slot_copies = all[3],
+        all_held = all[4],
+        made_again = COPIES_LET_GO[5].load(Ordering::Relaxed),
+        made_again_within_2s = COPIES_LET_GO[6].load(Ordering::Relaxed),
+        "idle host copies of title buffers let go, slots that alone kept them back to null, in the last 5 s (VICTORY_COPY_EVICT)"
+    );
+}
+
+#[cfg(test)]
+mod copy_evict_tests {
+    use super::{CopySweep, changes, copy_evictable, copy_victims, find, found, let_go_copies_in, register, unregister};
+    use std::sync::Arc;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    const MIB: u64 = 1 << 20;
+    const LEN: u64 = 64 << 10;
+
+    #[test]
+    fn the_longest_idle_go_first_then_the_largest_until_the_need_is_covered() {
+        let copies = vec![(1, 25, 4 * MIB), (2, 80, MIB), (3, 21, 8 * MIB), (4, 85, 2 * MIB)];
+        assert_eq!(copy_victims(copies.clone(), 2 * MIB), vec![4]);
+        assert_eq!(copy_victims(copies.clone(), 3 * MIB), vec![4, 2]);
+        assert_eq!(copy_victims(copies.clone(), 4 * MIB), vec![4, 2, 3]);
+        assert_eq!(copy_victims(copies.clone(), u64::MAX), vec![4, 2, 3, 1]);
+        assert_eq!(copy_victims(copies, 0), Vec::<i32>::new());
+    }
+
+    /// A title buffer of [`LEN`] bytes in memory of the test's own, registered
+    /// as `resource`, with its copy made. `None` without a host GPU, or where
+    /// the copy is one that is never let go (in place, in the card's memory).
+    fn buffer(resource: usize) -> Option<u64> {
+        crate::host::host()?;
+        // SAFETY: fresh memory of the test's own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        register(resource, base, LEN);
+        let evictable = copy_evictable(&find(base, 16).expect("a copy"));
+        if !evictable {
+            gone(resource, base);
+            return None;
+        }
+        Some(base)
+    }
+
+    fn gone(resource: usize, base: u64) {
+        unregister(resource, base);
+        // SAFETY: the memory `buffer` allocated, which nothing reads now.
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    fn sweep(base: u64) -> CopySweep {
+        let frame = crate::frame::current();
+        let_go_copies_in(base..base + LEN, u64::MAX, &|_| true, frame, frame)
+    }
+
+    #[test]
+    fn an_idle_copy_is_let_go_and_the_next_ask_makes_a_new_one() {
+        let Some(base) = buffer(0x2026_ce01) else { return };
+        let id = find(base, 16).expect("a copy").id();
+        let swept = sweep(base);
+        assert_eq!((swept.went, swept.bytes, swept.held), (1, LEN, 0));
+        let new = find(base, 16).expect("a new copy");
+        assert_ne!(new.id(), id);
+        assert_eq!(new.span(), (base, LEN));
+        drop(new);
+        gone(0x2026_ce01, base);
+    }
+
+    #[test]
+    fn a_copy_held_elsewhere_stays() {
+        let Some(base) = buffer(0x2026_ce02) else { return };
+        let held = find(base, 16).expect("a copy");
+        let swept = sweep(base);
+        assert_eq!((swept.went, swept.held), (0, 1));
+        assert!(Arc::ptr_eq(&held, &find(base, 16).expect("the same copy")));
+        drop(held);
+        gone(0x2026_ce02, base);
+    }
+
+    #[test]
+    fn a_copy_whose_buffer_is_kept_stays_until_it_is_let_go() {
+        let Some(base) = buffer(0x2026_ce03) else { return };
+        let (id, kept) = {
+            let copy = find(base, 16).expect("a copy");
+            (copy.id(), copy.buffer.clone())
+        };
+        let swept = sweep(base);
+        assert_eq!((swept.went, swept.slots, swept.held), (0, 0, 1));
+        assert_eq!(find(base, 16).expect("the same copy").id(), id);
+        drop(kept);
+        assert_eq!(sweep(base).went, 1);
+        assert_ne!(find(base, 16).expect("a new copy").id(), id);
+        gone(0x2026_ce03, base);
+    }
+
+    #[test]
+    fn the_lookup_cache_answers_nothing_after_a_copy_goes() {
+        let Some(base) = buffer(0x2026_ce04) else { return };
+        let id = find(base, 16).expect("a copy").id();
+        let before = changes();
+        assert_eq!(sweep(base).went, 1);
+        assert!(changes() > before);
+        assert!(found(base, 16).is_none());
+        assert_ne!(find(base, 16).expect("a new copy").id(), id);
+        gone(0x2026_ce04, base);
+    }
+}
+
 /// Host copies alive and the bytes of title memory they copy (counters only:
 /// the always-on process memory: line, crate::procmem).
 pub(crate) fn live_copies() -> [u64; 2] {
@@ -9046,7 +9418,9 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     let state = buffers_read();
     let key = state.find(address, end)?;
-    state.map.get(&key)?.shadow.clone()
+    let shadow = state.map.get(&key)?.shadow.clone()?;
+    touched(&shadow);
+    Some(shadow)
 }
 
 /// All live host copies (title buffer shadows and loose windows) whose title
@@ -9204,6 +9578,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
+        touched(&shadow);
         return BufferHit::Found(Some(shadow));
     }
     let Some(end) = address.checked_add(len.max(1)) else {
@@ -9218,6 +9593,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
                 }
+                touched(shadow);
                 return BufferHit::Found(Some(shadow.clone()));
             }
             Some(_) => {}
@@ -9234,6 +9610,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         return BufferHit::Found(None);
     };
     if entry.shadow.is_none() {
+        copy_made(key);
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
@@ -9340,6 +9717,8 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             carded(&shadow);
         }
         entry.shadow = Some(shadow);
+    } else if let Some(shadow) = &entry.shadow {
+        touched(shadow);
     }
     BufferHit::Found(entry.shadow.clone())
 }
@@ -9771,9 +10150,14 @@ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::
 /// through the heap looked cold to [`card_late`] and [`let_go_idle`] however
 /// often the mesh shaders read them (issue 4036: 266 windows, 1,140 MB, all
 /// left in the PC's memory). `VICTORY_HEAP_WINDOWS_USED=0` leaves it out.
+/// A title buffer's copy counts as asked for too ([`touched`]).
 pub(crate) fn heap_used(shadow: &Shadow) {
+    if !shadow.window {
+        touched(shadow);
+        return;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_WINDOWS_USED").is_none_or(|v| v != "0")) || !shadow.window {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_WINDOWS_USED").is_none_or(|v| v != "0")) {
         return;
     }
     let now = crate::host::moment();
