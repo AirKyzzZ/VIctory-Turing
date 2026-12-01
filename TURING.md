@@ -14,11 +14,13 @@ performance.
 | world load | runs out of RAM, frames of 2-100 s | loads |
 | process memory at the world load | 17-18 GB | about 16-17 GB, 4 GB of RAM left free in the world |
 | VRAM | 5.7 GB, over the 5.1 GB budget | 4.8 GB |
-| opening, steady | not reached | 13 fps (77 ms a frame), no crash |
+| opening, steady | not reached | 13-14 fps (74-77 ms a frame), no crash |
+| with DLSS ultra performance + FSR 3 frame generation | | 26-29 fps on screen (13-15 rendered) |
 | bottleneck | system RAM | GPU (95-100 % busy) |
 
-Not smooth yet. The GPU spends about 75 ms a frame on the title's own passes; the next work is making those
-cheaper on Turing. Renderer port 1 (`VICTORY_PORT_CONSTANTS`) saves about 1 GB of RAM but leaves the title's buffers
+Not smooth yet. The GPU spends about 71 ms a frame on the title's own passes, at full clocks but about 97 W
+of its 170 W: it waits on itself through some 1,000 small dependent passes more than it works. The CPU's
+preparing of each frame (52-61 ms) saturates a 6-core CPU. Both have to halve for 30 fps rendered. Renderer port 1 (`VICTORY_PORT_CONSTANTS`) saves about 1 GB of RAM but leaves the title's buffers
 in the PC's memory, where the card reads them over the bus: 133 ms of GPU work a frame with it, 77 without.
 
 ## Before you run it on 16 GB of RAM
@@ -52,6 +54,15 @@ in the PC's memory, where the card reads them over the bus: 133 ms of GPU work a
 - `VICTORY_TEXTURE_MAX` (texture size cap) and `VICTORY_STAGING_RAM_RESERVE_MB` (no texture staging ahead of need
   under that much free RAM), from [Project-Echidna](https://github.com/fauxn9/Project-Echidna). Off by default: on 6 GB
   cards textures already take VRAM level by level, and the cap measured no gain here.
+- The console's legacy multiply guarded only where an infinity can reach it (`VICTORY_LEGACY_MUL`, default
+  `data`; 78.4 -> 74.8 ms of GPU a frame) and one console load's dwords read four at a time (74.8 -> 71.0 ms).
+- More title buffers in VRAM, unsampled textures let go, fewer lock rounds and residency waits on 6 GB cards
+  (77.1 -> 74.5 ms a frame, CPU 84 -> 62 %).
+- `VICTORY_GROUP_PACK=<K>`: console groups of 32 threads run K to a host group (from ProjectLeonida/mandy
+  971b5ae034 via Project-Echidna). Off: on the RTX 2060 some passes got faster and the total did not.
+- Measured and left as they were: a second host queue (the title's compute queue is ~10 % of the card's time),
+  `VICTORY_SUBMIT_SPLIT` (slower on 6 cores), `VICTORY_INDIRECT_BATCH=3`, `VICTORY_GUARD_HOT`, the RDNA forms of
+  max/min.
 - The process memory line counts the 32 MiB slabs the NVIDIA driver allocates and no longer counts the title's
   section views as named private bytes (upstream PR #4204).
 
