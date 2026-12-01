@@ -182,7 +182,8 @@ $vramMb = try { [int]((& nvidia-smi --query-gpu=memory.total --format=csv,nohead
 if ($ramGb -gt 0 -and $ramGb -le 16.5 -and $vramMb -gt 0 -and $vramMb -le 6200) {
     $settings.VICTORY_TEXTURE_BUDGET_MB = '1500'; $settings.VICTORY_WINDOW_KB = '256'
     $settings.VICTORY_INPLACE = '3'; $settings.VICTORY_INPLACE_VIEW = '2'
-    $settings.VICTORY_PORT_CONSTANTS = '1'; $settings.VICTORY_PORT_LIMIT_GB = '1024'
+    # Port 1 left the title's buffers in the PC's memory: the card read them over the bus, 132 -> 77 ms of GPU a frame without it (T13 vs T23).
+    $settings.VICTORY_PORT_CONSTANTS = '0'
     $settings.VICTORY_WRITTEN_RANGE = '1'
 }
 if (-not $SeriesS) {
