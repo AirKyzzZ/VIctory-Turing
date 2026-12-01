@@ -1023,6 +1023,32 @@ thread_local! {
 }
 
 /// The bits of [`super::rdna`] that count on this host.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyForm {
+    Exact,
+    Bounded,
+    Data,
+    Ieee,
+}
+
+/// How `v_mul_legacy_f32` and its kin are written on hosts other than RDNA
+/// (`VICTORY_LEGACY_MUL`): `bounded`, the RDNA host's form (a plain product
+/// where neither factor can be an infinity or no number against a zero of the
+/// other, a zero then possibly of the other sign); `data`, the same where the
+/// title's data is finite ([`Module::finite_data`]), the default; `ieee`, a
+/// plain product always (0 x inf is NaN); `exact`, both factors tested for
+/// zero. RTX 2060, open world: the title's GPU work 78.4 ms a frame exact, 74.8
+/// data, 71.5 ieee (runs T26, T30, T29, 2026-12-01).
+fn legacy_form() -> LegacyForm {
+    static FORM: std::sync::OnceLock<LegacyForm> = std::sync::OnceLock::new();
+    *FORM.get_or_init(|| match std::env::var("VICTORY_LEGACY_MUL").as_deref().map(str::trim) {
+        Ok("bounded") => LegacyForm::Bounded,
+        Ok("ieee") => LegacyForm::Ieee,
+        Ok("exact") => LegacyForm::Exact,
+        _ => LegacyForm::Data,
+    })
+}
+
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_RDNA.get() {
@@ -4536,7 +4562,28 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
+        if legacy_form() == LegacyForm::Ieee {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        if legacy_form() == LegacyForm::Data {
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
+            let (fa, fb) = (self.s.m.finite_data(a), self.s.m.finite_data(b));
+            if a == b || fa && fb {
+                return m;
+            }
+            let zero = self.s.m.f32(0);
+            let z = match (fa, fb) {
+                (true, _) => self.s.m.cmp(c, pred::OEQ, a, zero),
+                (_, true) => self.s.m.cmp(c, pred::OEQ, b, zero),
+                _ => {
+                    let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+                    let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+                    self.s.m.bin(c, Bin::Or, az, bz)
+                }
+            };
+            return self.s.m.select(c, z, zero, m);
+        }
+        if host_rdna() & super::rdna::LEGACY != 0 || legacy_form() == LegacyForm::Bounded {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
