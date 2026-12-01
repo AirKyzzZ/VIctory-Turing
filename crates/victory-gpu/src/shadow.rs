@@ -5832,22 +5832,24 @@ mod shown_tests {
 }
 
 /// `VICTORY_COPY_EVICT=1` (off unless asked for): under the pressure
-/// [`let_go_shown`] answers to, host copies of title buffers the title keeps
-/// but nothing asked for in [`COPY_IDLE_MS`] and [`COPY_IDLE_FRAMES`] are let
-/// go ([`let_go_idle_copies`]); the next ask makes a new copy, which takes
-/// what it is asked for from title memory before it is read, as every new
-/// copy does. Before, only [`unregister`] let go of them: on a scripted
-/// 15-minute route through new areas on an RTX 2060 6 GB / 16 GB PC they went
-/// from 1 (174 MB) to 10,063 (5,117 MB), the process's private bytes from 5.7
-/// to 20.9 GB and the PC's free memory from 9.9 to 0.6 GB, and every freeze of
-/// seconds came with heavy paging (2026-12-01, ab-T58).
-/// `VICTORY_L0_SLOT_EVICT`, which does this for windows outside buffers, found
-/// 24 of them (6 MB) in the same run.
+/// [`let_go_shown`] answers to, host copies of title memory nothing asked for
+/// in [`COPY_IDLE_MS`] and [`COPY_IDLE_FRAMES`] are let go
+/// ([`let_go_idle_copies`]): title buffers' copies the title keeps, and
+/// windows outside buffers that descriptor slots still show. The next ask
+/// makes a new copy, which takes what it is asked for from title memory
+/// before it is read, as every new copy does. Before, only [`unregister`] let
+/// go of the first, and [`let_go_idle`] of windows nothing names: on a
+/// scripted 15-minute route through new areas on an RTX 2060 6 GB / 16 GB PC
+/// the copies went from 1 (174 MB) to 10,063 (5,117 MB), the process's
+/// private bytes from 5.7 to 20.9 GB and the PC's free memory from 9.9 to
+/// 0.6 GB, and every freeze of seconds came with heavy paging (2026-12-01,
+/// ab-T58). `VICTORY_L0_SLOT_EVICT` found 24 windows (6 MB) in the same run.
+/// With title buffers alone this let nothing go (T61): the 3,965 MB of copies
+/// in the PC's memory were windows. The line says why each idle copy stayed.
 ///
 /// shortcut: only copies with one side, in the PC's memory, that shaders were
-/// never declared to write ([`copy_evictable`]). Copies in the card's memory,
-/// in place or mapped on the card, and every copy shaders write, stay until
-/// the title lets go of the buffer.
+/// never declared to write ([`copy_unfit`]). Copies in the card's memory, in
+/// place or mapped on the card, and every copy shaders write, stay.
 fn copy_evict() -> bool {
     crate::asked_for!("VICTORY_COPY_EVICT")
 }
@@ -5859,7 +5861,7 @@ const COPY_IDLE_FRAMES: u64 = 60;
 
 /// [`copy_evict`]: a title buffer's copy was asked for now ([`lookup_buffer`],
 /// [`peek`], [`heap_used`]). Without it a buffer's copy keeps the moment it
-/// was made.
+/// was made. (A window's is noted by [`loose`] and [`heap_used`] anyway.)
 fn touched(shadow: &Shadow) {
     if !copy_evict() {
         return;
@@ -5870,20 +5872,53 @@ fn touched(shadow: &Shadow) {
     }
 }
 
-/// Whether [`let_go_idle_copies`] may let `s` go once nothing but the table
-/// holds it: a title buffer's copy with one side, in the PC's memory, that
-/// shaders were never declared to write (title memory then has all it holds),
-/// with nothing of a submission pending or landing in it.
+/// Why [`let_go_copies_in`] passed an idle-looking copy over, by the indices
+/// below, in the order it looks.
+const WHY: [&str; 11] =
+    ["kind", "written", "pending", "recent", "held", "kept", "slot_lately", "slot_other", "slot_indexed", "busy", "budget"];
+/// In the card's memory, in place, mapped on the card, taken over or taking over.
+const WHY_KIND: usize = 0;
+/// Shaders were declared to write it (or store in it by address).
+const WHY_WRITTEN: usize = 1;
+/// A submission's writes are pending or landing in it.
+const WHY_PENDING: usize = 2;
+/// Asked for within [`COPY_IDLE_MS`] / [`COPY_IDLE_FRAMES`].
+const WHY_RECENT: usize = 3;
+/// Something else holds the copy itself: a list, a pass, a submission.
+const WHY_HELD: usize = 4;
+/// Something other than slots keeps its buffer (a list's kept resources).
+const WHY_KEPT: usize = 5;
+/// A slot that shows it was in a draw's table after the cutoff.
+const WHY_SLOT_LATELY: usize = 6;
+/// A dynamic or sampler slot shows it.
+const WHY_SLOT_OTHER: usize = 7;
+/// A slot that shaders pick by index shows it.
+const WHY_SLOT_INDEXED: usize = 8;
+/// Changed between the look and the letting go (a slot busy, the copy asked for).
+const WHY_BUSY: usize = 9;
+/// Could have gone; the sweep's bytes were covered by others.
+const WHY_BUDGET: usize = 10;
+
+/// Why `s` is not one [`let_go_copies_in`] may let go whatever holds it: one
+/// side, in the PC's memory, never declared written by shaders (title memory
+/// then has all it holds), nothing of a submission pending or landing in it.
+fn copy_unfit(s: &Shadow) -> Option<usize> {
+    let chained = s.window && s.before_me.try_lock().map_or(true, |before| !before.is_empty());
+    if s.card.is_some() || s.mapped || s.place.is_some() || s.taken_over.load(Ordering::Relaxed) || chained {
+        return Some(WHY_KIND);
+    }
+    if s.written() || s.stores_kept() {
+        return Some(WHY_WRITTEN);
+    }
+    if s.has_pending.load(Ordering::Relaxed) || s.landing.load(Ordering::Relaxed) {
+        return Some(WHY_PENDING);
+    }
+    None
+}
+
+#[cfg(test)]
 fn copy_evictable(s: &Shadow) -> bool {
-    !s.window
-        && s.card.is_none()
-        && !s.mapped
-        && s.place.is_none()
-        && !s.written()
-        && !s.stores_kept()
-        && !s.taken_over.load(Ordering::Relaxed)
-        && !s.has_pending.load(Ordering::Relaxed)
-        && !s.landing.load(Ordering::Relaxed)
+    copy_unfit(s).is_none()
 }
 
 /// Tenths of a second from `moment` ([`crate::host::moment`]) to now.
@@ -5908,144 +5943,225 @@ fn copy_victims<K: Copy>(mut copies: Vec<(K, u64, u64)>, need: u64) -> Vec<K> {
     out
 }
 
-/// Since the start: copies [`let_go_idle_copies`] let go and their bytes,
-/// descriptor slots it put back to null, the copies only they kept, idle
-/// copies passed over because something held them, and copies made again
-/// after being let go, of them within 2 s.
-static COPIES_LET_GO: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Where a copy [`let_go_copies_in`] looks at is named: [`BUFFERS`] (start,
+/// resource) or [`LOOSE`] (start, bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Home {
+    Buffer(u64, usize),
+    Window(u64, u64),
+}
 
-/// The first five of [`COPIES_LET_GO`] since the last line
+impl Home {
+    fn side(self) -> usize {
+        match self {
+            Home::Buffer(..) => 0,
+            Home::Window(..) => 1,
+        }
+    }
+}
+
+/// Since the start, for title buffers' copies then windows: those
+/// [`let_go_idle_copies`] let go and their bytes, descriptor slots it put back
+/// to null, the copies only they kept, and copies made again after being let
+/// go, of them within 2 s.
+static COPIES_LET_GO: [[AtomicU64; 6]; 2] = [const { [const { AtomicU64::new(0) }; 6] }; 2];
+
+/// The first four of [`COPIES_LET_GO`], and the [`WHY`]s, since the last line
 /// [`let_go_idle_copies`] wrote.
-static COPIES_LET_GO_LATELY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COPIES_LATELY: [[AtomicU64; 4 + WHY.len()]; 2] = [const { [const { AtomicU64::new(0) }; 4 + WHY.len()] }; 2];
 
-/// The title buffers (start, resource) whose copies [`let_go_idle_copies`] let
-/// go in the last minute, and when (`crate::host::now_ms`).
-static COPIES_GONE: Mutex<BTreeMap<(u64, usize), u64>> = Mutex::new(BTreeMap::new());
+/// The copies [`let_go_idle_copies`] let go in the last minute, and when
+/// (`crate::host::now_ms`).
+static COPIES_GONE: Mutex<BTreeMap<Home, u64>> = Mutex::new(BTreeMap::new());
 
-/// [`copy_evict`]: the copy of title buffer `key` is being made; counted in
+/// [`copy_evict`]: the copy named `home` is being made; counted in
 /// [`COPIES_LET_GO`] if one was let go.
-fn copy_made(key: (u64, usize)) {
+fn copy_made(home: Home) {
     if !copy_evict() {
         return;
     }
-    let Some(at) = COPIES_GONE.lock().unwrap_or_else(|e| e.into_inner()).remove(&key) else {
+    let Some(at) = COPIES_GONE.lock().unwrap_or_else(|e| e.into_inner()).remove(&home) else {
         return;
     };
-    COPIES_LET_GO[5].fetch_add(1, Ordering::Relaxed);
+    COPIES_LET_GO[home.side()][4].fetch_add(1, Ordering::Relaxed);
     if crate::host::now_ms().saturating_sub(at) <= 2_000 {
-        COPIES_LET_GO[6].fetch_add(1, Ordering::Relaxed);
+        COPIES_LET_GO[home.side()][5].fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// What [`let_go_copies_in`] did.
+/// What [`let_go_copies_in`] did, for title buffers' copies then windows.
 #[derive(Debug, Default)]
 struct CopySweep {
     /// Copies let go, and their bytes.
-    went: u64,
-    bytes: u64,
-    /// Slots put back to null, the copies only they kept, those copies' bytes.
-    slots: u64,
-    shown: u64,
-    shown_bytes: u64,
-    /// Idle copies something other than the table and title slots held.
-    held: u64,
+    went: [u64; 2],
+    bytes: [u64; 2],
+    /// Slots put back to null, the copies only they kept.
+    slots: [u64; 2],
+    shown: [u64; 2],
     /// Idle copies it could let go.
     candidates: u64,
+    /// Copies passed over, by [`WHY`].
+    why: [[u64; WHY.len()]; 2],
 }
 
-/// [`let_go_idle_copies`] over the title buffers that begin in `within`. Of
-/// the copies [`copy_evictable`] whose last ask `idle` says is long enough
-/// ago, the [`copy_victims`] of `need` among those
-/// - only the table holds (no list, pass or submission, and no descriptor
+/// An idle copy [`let_go_copies_in`] found.
+struct IdleCopy {
+    home: Home,
+    raw: usize,
+    tenths: u64,
+    len: u64,
+    /// Only the table holds it.
+    alone: bool,
+}
+
+/// [`let_go_idle_copies`] over the title buffers and the windows that begin
+/// in `within`. Of the copies [`copy_unfit`] lets through whose last ask
+/// `idle` says is long enough ago, the [`copy_victims`] of `need` among those
+/// - only their table holds (no list, pass or submission, and no descriptor
 ///   slot: a slot keeps the buffer it shows, `HostHeap::kept`): out of the
-///   table under its lock, held by nothing then (which [`found`] checks
-///   against [`BUFFERS_CHANGED`]), and retired;
-/// - only the table and title slots no draw's table showed after frame
-///   `cutoff` keep ([`crate::descriptor::evictable_window_slots`]): those
-///   slots back to null, as `VICTORY_L0_SLOT_EVICT` does for windows, and the
-///   next sweep lets the copy go if nothing asked for it meanwhile. A copy a
-///   slot that shaders pick by index shows stays: no draw makes such a slot
-///   again before a shader reads it.
+///   table under its lock, held by nothing then, and retired. [`found`]
+///   checks [`BUFFERS_CHANGED`] against this, and [`loose`] hands windows out
+///   under [`LOOSE`]'s lock;
+/// - only their table and title slots no draw's table showed after frame
+///   `cutoff` keep ([`crate::descriptor::window_slots`]): those slots back to
+///   null, as `VICTORY_L0_SLOT_EVICT` does, and the next sweep lets the copy
+///   go if nothing asked for it meanwhile. A copy a slot that shaders pick by
+///   index shows stays: no draw makes such a slot again before a shader
+///   reads it.
 fn let_go_copies_in(within: std::ops::Range<u64>, need: u64, idle: &dyn Fn(u64) -> bool, frame: u64, cutoff: u64) -> CopySweep {
     let mut out = CopySweep::default();
-    // (key, host buffer, tenths since asked for, bytes, only the table holds it)
-    let mut idle_copies: Vec<((u64, usize), usize, u64, u64, bool)> = Vec::new();
+    let mut found: Vec<IdleCopy> = Vec::new();
+    let mut look = |home: Home, s: &Arc<Shadow>, out: &mut CopySweep| {
+        let side = home.side();
+        let used = s.used.load(Ordering::Relaxed);
+        let why = copy_unfit(s).or_else(|| {
+            if !idle(used) {
+                Some(WHY_RECENT)
+            } else if Arc::strong_count(s) > 1 {
+                Some(WHY_HELD)
+            } else {
+                None
+            }
+        });
+        match why {
+            Some(why) => out.why[side][why] += 1,
+            None => found.push(IdleCopy {
+                home,
+                raw: windows::core::Interface::as_raw(&s.buffer) as usize,
+                tenths: tenths_since(used),
+                len: s.len,
+                alone: crate::host::references(&s.buffer) == 1,
+            }),
+        }
+    };
     {
         let state = buffers_read();
-        for (&key, entry) in state.map.range((within.start, 0)..(within.end, 0)) {
-            let Some(s) = &entry.shadow else { continue };
-            let used = s.used.load(Ordering::Relaxed);
-            if !copy_evictable(s) || !idle(used) {
-                continue;
+        for (&(start, resource), entry) in state.map.range((within.start, 0)..(within.end, 0)) {
+            if let Some(s) = &entry.shadow {
+                look(Home::Buffer(start, resource), s, &mut out);
             }
-            if Arc::strong_count(s) > 1 {
-                out.held += 1;
-                continue;
-            }
-            let raw = windows::core::Interface::as_raw(&s.buffer) as usize;
-            idle_copies.push((key, raw, tenths_since(used), s.len, crate::host::references(&s.buffer) == 1));
         }
     }
-    if idle_copies.is_empty() {
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for (&(start, len), s) in map.range((within.start, 0)..(within.end, 0)) {
+            look(Home::Window(start, len), s, &mut out);
+        }
+    }
+    if found.is_empty() {
         return out;
     }
-    let raws: std::collections::HashSet<usize> = idle_copies.iter().filter(|c| !c.4).map(|c| c.1).collect();
-    let mut slots = if raws.is_empty() {
-        std::collections::HashMap::new()
+    let raws: std::collections::HashSet<usize> = found.iter().filter(|c| !c.alone).map(|c| c.raw).collect();
+    let (mut slots, blocked) = if raws.is_empty() {
+        Default::default()
     } else {
-        crate::descriptor::evictable_window_slots(&raws, frame, cutoff)
+        crate::descriptor::window_slots(&raws, frame, cutoff)
     };
-    slots.retain(|_, (_, indexed)| !*indexed);
-    let candidates: Vec<(usize, u64, u64)> = idle_copies
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.4 || slots.contains_key(&c.1))
-        .map(|(i, c)| (i, c.2, c.3))
-        .collect();
-    out.held += (idle_copies.len() - candidates.len()) as u64;
-    out.candidates = candidates.len() as u64;
-    let (alone, shown): (Vec<usize>, Vec<usize>) =
-        copy_victims(candidates, need).into_iter().partition(|&i| idle_copies[i].4);
-    if !alone.is_empty() {
-        let gone: Vec<((u64, usize), Arc<Shadow>)> = {
-            let mut state = buffers();
-            // Against `found`'s fence: it sees the change counted, or this sees the copy held.
-            std::sync::atomic::fence(Ordering::SeqCst);
-            alone
-                .iter()
-                .filter_map(|&i| {
-                    let key = idle_copies[i].0;
-                    let entry = state.map.get_mut(&key)?;
-                    let s = entry.shadow.as_ref()?;
-                    let free = copy_evictable(s)
-                        && idle(s.used.load(Ordering::Relaxed))
-                        && Arc::strong_count(s) == 1
-                        && crate::host::references(&s.buffer) == 1;
-                    free.then(|| entry.shadow.take()).flatten().map(|s| (key, s))
-                })
-                .collect()
+    let mut candidates: Vec<(usize, u64, u64)> = Vec::new();
+    for (i, c) in found.iter().enumerate() {
+        let why = if c.alone {
+            None
+        } else if let Some(&lately) = blocked.get(&c.raw) {
+            Some(if lately { WHY_SLOT_LATELY } else { WHY_SLOT_OTHER })
+        } else {
+            match slots.get(&c.raw) {
+                None => Some(WHY_KEPT),
+                Some((_, true)) => Some(WHY_SLOT_INDEXED),
+                Some(_) => None,
+            }
         };
-        out.held += (alone.len() - gone.len()) as u64;
-        let now = crate::host::now_ms();
-        {
-            let mut map = COPIES_GONE.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, at| now.saturating_sub(*at) < 60_000);
-            map.extend(gone.iter().map(|(key, _)| (*key, now)));
-        }
-        for (_, shadow) in gone {
-            out.went += 1;
-            out.bytes += shadow.len;
-            crate::host::retire(shadow);
+        match why {
+            Some(why) => out.why[c.home.side()][why] += 1,
+            None => candidates.push((i, c.tenths, c.len)),
         }
     }
+    out.candidates = candidates.len() as u64;
+    let victims = copy_victims(candidates.clone(), need);
+    let chosen: std::collections::HashSet<usize> = victims.iter().copied().collect();
+    for &(i, ..) in &candidates {
+        if !chosen.contains(&i) {
+            out.why[found[i].home.side()][WHY_BUDGET] += 1;
+        }
+    }
+    let (alone, shown): (Vec<usize>, Vec<usize>) = victims.into_iter().partition(|&i| found[i].alone);
+    let free = |s: &Arc<Shadow>| {
+        copy_unfit(s).is_none()
+            && idle(s.used.load(Ordering::Relaxed))
+            && Arc::strong_count(s) == 1
+            && crate::host::references(&s.buffer) == 1
+    };
+    let mut gone: Vec<(Home, Arc<Shadow>)> = Vec::new();
+    if alone.iter().any(|&i| found[i].home.side() == 0) {
+        let mut state = buffers();
+        // Against `found`'s fence: it sees the change counted, or this sees the copy held.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        for &i in &alone {
+            let Home::Buffer(start, resource) = found[i].home else { continue };
+            let Some(entry) = state.map.get_mut(&(start, resource)) else { continue };
+            if entry.shadow.as_ref().is_some_and(free)
+                && let Some(s) = entry.shadow.take()
+            {
+                gone.push((found[i].home, s));
+            }
+        }
+    }
+    if alone.iter().any(|&i| found[i].home.side() == 1) {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        for &i in &alone {
+            let Home::Window(start, len) = found[i].home else { continue };
+            if map.get(&(start, len)).is_some_and(free)
+                && let Some(s) = map.remove(&(start, len))
+            {
+                gone.push((found[i].home, s));
+            }
+        }
+    }
+    let went: std::collections::HashSet<Home> = gone.iter().map(|(home, _)| *home).collect();
+    for &i in &alone {
+        if !went.contains(&found[i].home) {
+            out.why[found[i].home.side()][WHY_BUSY] += 1;
+        }
+    }
+    let now = crate::host::now_ms();
+    if !gone.is_empty() {
+        let mut map = COPIES_GONE.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, at| now.saturating_sub(*at) < 60_000);
+        map.extend(gone.iter().map(|(home, _)| (*home, now)));
+    }
+    for (home, shadow) in gone {
+        out.went[home.side()] += 1;
+        out.bytes[home.side()] += shadow.len;
+        crate::host::retire(shadow);
+    }
     for i in shown {
-        let raw = idle_copies[i].1;
-        let Some((of, _)) = slots.remove(&raw) else { continue };
-        let n = crate::descriptor::evict_window_slots(raw, &of);
-        out.slots += n;
+        let c = &found[i];
+        let Some((of, _)) = slots.remove(&c.raw) else { continue };
+        let n = crate::descriptor::evict_window_slots(c.raw, &of);
+        out.slots[c.home.side()] += n;
         if n == of.len() as u64 {
-            out.shown += 1;
-            out.shown_bytes += idle_copies[i].3;
+            out.shown[c.home.side()] += 1;
+        } else {
+            out.why[c.home.side()][WHY_BUSY] += 1;
         }
     }
     out
@@ -6053,8 +6169,8 @@ fn let_go_copies_in(within: std::ops::Range<u64>, need: u64, idle: &dyn Fn(u64) 
 
 /// [`copy_evict`], once a second from the sweep, after [`let_go_idle`], with
 /// `Host::video_memory`'s numbers: as much as [`let_go_shown`] aims at
-/// ([`shown_to_let_go`]), out of idle copies of title buffers
-/// ([`let_go_copies_in`]). A line every 5 s while there is pressure.
+/// ([`shown_to_let_go`]), out of idle copies ([`let_go_copies_in`]). A line
+/// every 5 s while there is pressure.
 pub(crate) fn let_go_idle_copies(video: Option<[u64; 4]>) {
     if !copy_evict() {
         return;
@@ -6070,42 +6186,54 @@ pub(crate) fn let_go_idle_copies(video: Option<[u64; 4]>) {
     };
     let idle = |used: u64| crate::host::long_ago(used, COPY_IDLE_MS, COPY_IDLE_FRAMES);
     let this = let_go_copies_in(0..u64::MAX, need, &idle, frame, cutoff);
-    let add = [this.went, this.bytes, this.slots, this.shown, this.held];
-    let all: [u64; 5] = std::array::from_fn(|i| {
-        COPIES_LET_GO_LATELY[i].fetch_add(add[i], Ordering::Relaxed);
-        COPIES_LET_GO[i].fetch_add(add[i], Ordering::Relaxed) + add[i]
-    });
+    for side in 0..2 {
+        let add = [this.went[side], this.bytes[side], this.slots[side], this.shown[side]];
+        for (i, n) in add.into_iter().chain(this.why[side]).enumerate() {
+            COPIES_LATELY[side][i].fetch_add(n, Ordering::Relaxed);
+        }
+        for (i, n) in add.into_iter().enumerate() {
+            COPIES_LET_GO[side][i].fetch_add(n, Ordering::Relaxed);
+        }
+    }
     static LAST_LOG: AtomicU64 = AtomicU64::new(0);
     let last = LAST_LOG.load(Ordering::Relaxed);
     if now_ms < last + 5_000 || LAST_LOG.compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
-    let lately: [u64; 5] = std::array::from_fn(|i| COPIES_LET_GO_LATELY[i].swap(0, Ordering::Relaxed));
+    let says: [String; 2] = std::array::from_fn(|side| {
+        let lately: Vec<u64> = COPIES_LATELY[side].iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
+        let all: Vec<u64> = COPIES_LET_GO[side].iter().map(|n| n.load(Ordering::Relaxed)).collect();
+        let why: Vec<String> = WHY.iter().zip(&lately[4..]).map(|(name, n)| format!("{name} {n}")).collect();
+        format!(
+            "{} let go ({} MB), {} slots back to null for {} more; since the start {} ({} MB) and {} slots, {} made again ({} within 2 s); \
+             passed over (copy-looks): {}",
+            lately[0],
+            lately[1] >> 20,
+            lately[2],
+            lately[3],
+            all[0],
+            all[1] >> 20,
+            all[2],
+            all[4],
+            all[5],
+            why.join(", ")
+        )
+    });
     tracing::info!(
-        copies = lately[0],
-        mib = lately[1] >> 20,
-        slots = lately[2],
-        slot_copies = lately[3],
-        held = lately[4],
         candidates = this.candidates,
         need_mib = need >> 20,
         host_pressured,
         shared_used_mib = shared.map_or(0, |(_, used)| used >> 20),
         shared_budget_mib = shared.map_or(0, |(budget, _)| budget >> 20),
-        all_copies = all[0],
-        all_mib = all[1] >> 20,
-        all_slots = all[2],
-        all_slot_copies = all[3],
-        all_held = all[4],
-        made_again = COPIES_LET_GO[5].load(Ordering::Relaxed),
-        made_again_within_2s = COPIES_LET_GO[6].load(Ordering::Relaxed),
-        "idle host copies of title buffers let go, slots that alone kept them back to null, in the last 5 s (VICTORY_COPY_EVICT)"
+        "idle host copies of title memory, the last 5 s (VICTORY_COPY_EVICT): title buffers {}; windows {}",
+        says[0],
+        says[1]
     );
 }
 
 #[cfg(test)]
 mod copy_evict_tests {
-    use super::{CopySweep, changes, copy_evictable, copy_victims, find, found, let_go_copies_in, register, unregister};
+    use super::{CopySweep, WHY_HELD, WHY_KEPT, changes, copy_evictable, copy_victims, find, found, let_go_copies_in, register, unregister};
     use std::sync::Arc;
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
@@ -6155,7 +6283,7 @@ mod copy_evict_tests {
         let Some(base) = buffer(0x2026_ce01) else { return };
         let id = find(base, 16).expect("a copy").id();
         let swept = sweep(base);
-        assert_eq!((swept.went, swept.bytes, swept.held), (1, LEN, 0));
+        assert_eq!((swept.went[0], swept.bytes[0], swept.why[0][WHY_HELD]), (1, LEN, 0));
         let new = find(base, 16).expect("a new copy");
         assert_ne!(new.id(), id);
         assert_eq!(new.span(), (base, LEN));
@@ -6168,7 +6296,7 @@ mod copy_evict_tests {
         let Some(base) = buffer(0x2026_ce02) else { return };
         let held = find(base, 16).expect("a copy");
         let swept = sweep(base);
-        assert_eq!((swept.went, swept.held), (0, 1));
+        assert_eq!((swept.went[0], swept.why[0][WHY_HELD]), (0, 1));
         assert!(Arc::ptr_eq(&held, &find(base, 16).expect("the same copy")));
         drop(held);
         gone(0x2026_ce02, base);
@@ -6182,10 +6310,10 @@ mod copy_evict_tests {
             (copy.id(), copy.buffer.clone())
         };
         let swept = sweep(base);
-        assert_eq!((swept.went, swept.slots, swept.held), (0, 0, 1));
+        assert_eq!((swept.went[0], swept.slots[0], swept.why[0][WHY_KEPT]), (0, 0, 1));
         assert_eq!(find(base, 16).expect("the same copy").id(), id);
         drop(kept);
-        assert_eq!(sweep(base).went, 1);
+        assert_eq!(sweep(base).went[0], 1);
         assert_ne!(find(base, 16).expect("a new copy").id(), id);
         gone(0x2026_ce03, base);
     }
@@ -6195,11 +6323,45 @@ mod copy_evict_tests {
         let Some(base) = buffer(0x2026_ce04) else { return };
         let id = find(base, 16).expect("a copy").id();
         let before = changes();
-        assert_eq!(sweep(base).went, 1);
+        assert_eq!(sweep(base).went[0], 1);
         assert!(changes() > before);
         assert!(found(base, 16).is_none());
         assert_ne!(find(base, 16).expect("a new copy").id(), id);
         gone(0x2026_ce04, base);
+    }
+
+    /// A window of title memory outside buffers (memory of the test's own,
+    /// on the window grid) that only [`super::LOOSE`] holds goes, and the next
+    /// ask makes a new one; one a caller holds stays.
+    #[test]
+    fn an_idle_window_is_let_go_and_a_held_one_stays() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let grid = super::WINDOW as usize;
+        // SAFETY: fresh memory of the test's own, two cells so one lies whole in it.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * grid, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        let cell = base.next_multiple_of(super::WINDOW);
+        let Some(window) = find(cell + 0x100, 16).filter(|w| w.window && copy_evictable(w)) else {
+            // SAFETY: the memory allocated above.
+            unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+            return;
+        };
+        let (start, len) = window.span();
+        let frame = crate::frame::current();
+        let sweep = || let_go_copies_in(start..start + 1, u64::MAX, &|_| true, frame, frame);
+        let held = sweep();
+        assert_eq!((held.went[1], held.why[1][WHY_HELD]), (0, 1));
+        let id = window.id();
+        drop(window);
+        assert_eq!(sweep().went[1], 1);
+        let new = find(cell + 0x100, 16).expect("a new window");
+        assert_ne!(new.id(), id);
+        drop(new);
+        super::remove_loose_for_test(start, len);
+        // SAFETY: the memory allocated above, which no copy names now.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 }
 
@@ -9610,7 +9772,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         return BufferHit::Found(None);
     };
     if entry.shadow.is_none() {
-        copy_made(key);
+        copy_made(Home::Buffer(key.0, key.1));
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
@@ -10231,6 +10393,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
+    copy_made(Home::Window(start, len));
     let shadow = made_window(start, len)?;
     note(&shadow);
     map.insert((start, len), shadow.clone());

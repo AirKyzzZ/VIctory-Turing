@@ -44,7 +44,7 @@ in the PC's memory, where the card reads them over the bus: 133 ms of GPU work a
 - Buffer sweep keeps weak references, so idle windows are no longer pinned in shared GPU memory
   (from [VIctory-NVIDIA-Lite](https://github.com/Dipuuu111/VIctory-NVIDIA-Lite) `0aca5809`).
 - Idle windows kept only by descriptor slots let go under memory pressure, `VICTORY_L0_SLOT_EVICT` (from the same).
-- `VICTORY_COPY_EVICT=1` (off by default, not measured in play yet): host copies of title buffers nothing used for
+- `VICTORY_COPY_EVICT=1` (off by default, not measured in play yet): host copies of title buffers and windows nothing used for
   5 s are let go under the same pressure, so the copies of areas left behind no longer pile up in the PC's memory.
 - `VICTORY_SPARE_FLOOR`: scratch chunks are not freed and remade under pressure
   (from [VIctory-RTX3050-4gb](https://github.com/ImTaneax/VIctory-RTX3050-4gb)).
