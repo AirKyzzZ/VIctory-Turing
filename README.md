@@ -94,6 +94,9 @@ Playable, not smooth yet. Full numbers and the switches behind them: [TURING.md]
 > edges in motion (first real play session on the 2060). Prefer `-Dlss performance` if you use it, or leave it off
 > while playing and judge for yourself.
    Override any of it with `-More @{ NAME = 'value' }`.
+   On such PCs it also lowers the game's own graphics settings (draw distance, grass, small objects, particle shadows,
+   water reflections, motion blur) before each start: about 10% faster on the RTX 2060, same picture.
+   `-GameSettings medium` or `-GameSettings keep` changes that; the first original is kept as `settings.xml.original`.
 4. **Close what you can** (browsers, Discord, launchers): every GB of RAM shows in the frame rate. RGB and
    motherboard tools count too: ASUS Armoury Crate's lighting helper alone took a quarter of a CPU core on the
    test PC.

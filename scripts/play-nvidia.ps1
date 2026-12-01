@@ -74,6 +74,9 @@ param(
     # cannot be written — Steam's launch options hand every argument over as it was typed, and
     # anything else starting this with -File does too, and no parameter can be given twice —
     # `NAME=VALUE`, several of them comma-separated in one `-More`; `NAME=` unsets a switch.
+    # The title's own graphics settings (its settings.xml) written before the start: low or medium, keep to leave them.
+    # Unset: low on PCs with a 6 GB card and up to 24 GB of RAM, keep elsewhere.
+    [ValidateSet('low', 'medium', 'keep')][string]$GameSettings,
     [object[]]$More = @()
 )
 $repo = Split-Path $PSScriptRoot -Parent
@@ -189,6 +192,24 @@ if ($ramGb -gt 0 -and $ramGb -le 24.5 -and $vramMb -gt 0 -and $vramMb -le 6200) 
     $settings.VICTORY_CARD_BUFFERS_MB = '1400'; $settings.VICTORY_QUEUE_BATCH_MAX = '1024'
     $settings.VICTORY_RESIDENT_LATER = '1'; $settings.VICTORY_PROCESS_MEMORY = '0'
     # Not VICTORY_SAMPLED_EVICT: in play it let go 37,083 textures that shaders then read as gray stand-ins for 10-45 s (first play session, 2026-12-01).
+    if (-not $GameSettings) { $GameSettings = 'low' }
+}
+# The title's settings.xml: fewer and nearer things drawn, after tshadofr/Leila's launcher (game_settings.rs). Low on the
+# RTX 2060 route: median frame 106 -> 96 ms, VRAM 5.17 -> 5.03 GB, picture as before (T58 vs T60, 2026-12-02). The title
+# writes its own values back, so they are set again at every start; the first original is kept as settings.xml.original.
+if ($GameSettings -in 'low', 'medium') {
+    $presets = @{
+        low    = @{ lodScale = '0.500000'; grassLod = '0.200000'; smallCullThreshold = '2.000000'; decorationResolutionShift = '2'; ssroSampleCount = '1'; shadowParticleShadows = 'false'; waterReflectionResX = '256'; waterReflectionSSR = 'false'; manualMipBias = '0.000000'; motionBlur = 'false' }
+        medium = @{ lodScale = '0.700000'; grassLod = '0.450000'; smallCullThreshold = '1.500000'; decorationResolutionShift = '1'; ssroSampleCount = '2'; shadowParticleShadows = 'false'; waterReflectionResX = '512'; waterReflectionSSR = 'false'; manualMipBias = '-0.500000'; motionBlur = 'false' }
+    }
+    $dataRoot = if ($env:VICTORY_HOME) { Join-Path $env:VICTORY_HOME 'data' } else { Join-Path $env:LOCALAPPDATA 'VIctory\data' }
+    foreach ($file in Get-ChildItem $dataRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'storage\settings\settings.xml' } | Where-Object { Test-Path $_ }) {
+        if (-not (Test-Path "$file.original")) { Copy-Item $file "$file.original" }
+        $xml = [IO.File]::ReadAllText($file)
+        foreach ($kv in $presets[$GameSettings].GetEnumerator()) { $xml = [regex]::Replace($xml, "(<$($kv.Key) value="")[^""]*("")", "`${1}$($kv.Value)`${2}") }
+        [IO.File]::WriteAllText($file, $xml)
+        Write-Host "Game graphics settings: $GameSettings ($file)"
+    }
 }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
