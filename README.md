@@ -56,6 +56,7 @@ xychart-beta
 |---|---|---|
 | World load | runs out of RAM, frames of 2-100 s | loads |
 | Open world, steady | not reached | **14 fps** (74 ms a frame), no crash in 10+ min |
+| With DLSS ultra performance + FSR 3 frame generation | | **26-29 fps on screen** (13-15 rendered) |
 | VRAM | 5.7 GB, over the 5.1 GB budget | 4.8 GB |
 | RAM left free in the world | none, constant paging | about 4 GB |
 | What limits a frame | system RAM | GPU, 93 % busy across ~1,000 shader passes |
@@ -85,7 +86,8 @@ Playable, not smooth yet. Full numbers and the switches behind them: [TURING.md]
    `-FrameGen -FgType fsr`. On the RTX 2060 that shows 24-25 fps from 12-13 rendered; input still responds at the
    rendered rate.
    `-Dlss ultraperformance` renders the scene at a third of the output (360p for 1080p): 77 -> 72 ms a frame on the
-   2060, softer picture. With frame generation on top that is about 28 fps on screen.
+   2060, softer picture. Both together (`-Dlss ultraperformance -FrameGen -FgType fsr`): 13-15 fps rendered,
+   **26-29 fps on screen** (median 27) in the open world.
    Override any of it with `-More @{ NAME = 'value' }`.
 4. **Close what you can** (browsers, Discord, launchers): every GB of RAM shows in the frame rate. RGB and
    motherboard tools count too: ASUS Armoury Crate's lighting helper alone took a quarter of a CPU core on the
