@@ -8755,6 +8755,10 @@ impl Buffers {
     }
 
     fn insert(&mut self, resource: usize, start: u64, len: u64) {
+        note_change(start, start.saturating_add(len));
+        if let Some(prev) = self.map.get(&(start, resource)) {
+            note_change(start, prev.end);
+        }
         for tier in &mut self.tiers {
             tier.remove(&(start, resource));
         }
@@ -8777,6 +8781,7 @@ impl Buffers {
 
     fn remove(&mut self, resource: usize, start: u64) -> Option<Entry> {
         let removed = self.map.remove(&(start, resource))?;
+        note_change(start, removed.end);
         self.tiers[tier(removed.end - start)].remove(&(start, resource));
         self.decrement_size(removed.end - start);
         Some(removed)
@@ -8856,9 +8861,36 @@ fn found_at(address: u64, len: u64) -> usize {
     (h >> 54) as usize % FOUND_MOST
 }
 
+/// Changes to [`BUFFERS`] by 2 MiB cell of the address space (hashed): an
+/// answer for an address can only change with a change of a buffer that holds
+/// it, so a remembered answer holds while its address's cell does. With one
+/// count for every change, the answers were let go some hundred times a second,
+/// and the search took 3% of the process's CPU on an RTX 2060 PC (xperf,
+/// 2026-12-01).
+static CELL_CHANGES: [AtomicU64; 1 << 16] = [const { AtomicU64::new(0) }; 1 << 16];
+const CELL_SHIFT: u32 = 21;
+
+fn cell_changes(address: u64) -> &'static AtomicU64 {
+    &CELL_CHANGES[(address >> CELL_SHIFT) as usize & (CELL_CHANGES.len() - 1)]
+}
+
+/// A buffer over `[start, end)` came, went, or got or lost its copy.
+fn note_change(start: u64, end: u64) {
+    let (first, last) = (start >> CELL_SHIFT, end.saturating_sub(1).max(start) >> CELL_SHIFT);
+    if last - first >= CELL_CHANGES.len() as u64 {
+        for c in &CELL_CHANGES {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+        return;
+    }
+    for cell in first..=last {
+        cell_changes(cell << CELL_SHIFT).fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let changed = cell_changes(address).load(Ordering::SeqCst);
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
         let (a, n, at, shadow) = f.get(found_at(address, len))?;
@@ -8867,7 +8899,7 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    (cell_changes(address).load(Ordering::SeqCst) == changed).then_some(shadow)
 }
 
 /// Remembers an answer given while `changed` was the count.
@@ -8967,6 +8999,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     {
         let mut state = buffers();
         for shadow in &gone {
+            note_change(shadow.start, shadow.start.saturating_add(shadow.len));
             let key = (shadow.start, shadow.len as usize);
             if state.map.get(&key).is_some_and(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow))) {
                 if let Some(entry) = state.map.get_mut(&key) {
@@ -9216,7 +9249,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             Some(Entry { shadow: Some(shadow), .. }) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, cell_changes(address).load(Ordering::SeqCst), shadow);
                 }
                 return BufferHit::Found(Some(shadow.clone()));
             }
@@ -9234,6 +9267,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         return BufferHit::Found(None);
     };
     if entry.shadow.is_none() {
+        note_change(key.0, entry.end);
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
