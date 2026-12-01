@@ -2296,6 +2296,7 @@ pub(crate) fn evict_slots(resource: usize, raw: usize, slots: &[EvictionSlot]) -
 /// which a draw's table showed after frame `cutoff`
 /// ([`host::HostHeap::slots_showing`]), with those slots and whether one of
 /// them is picked by index. A window a dynamic or sampler slot shows is left out.
+/// `let_go_copies_in` asks the same of title buffers' copies (`VICTORY_COPY_EVICT`).
 #[cfg(windows)]
 pub(crate) fn evictable_window_slots(
     raws: &std::collections::HashSet<usize>,
