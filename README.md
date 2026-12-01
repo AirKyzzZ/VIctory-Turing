@@ -88,6 +88,11 @@ Playable, not smooth yet. Full numbers and the switches behind them: [TURING.md]
    `-Dlss ultraperformance` renders the scene at a third of the output (360p for 1080p): 77 -> 72 ms a frame on the
    2060, softer picture. Both together (`-Dlss ultraperformance -FrameGen -FgType fsr`): 13-15 fps rendered,
    **26-29 fps on screen** (median 27) in the open world.
+
+> [!WARNING]
+> Frame generation needs a decent base frame rate: from 12-15 fps rendered at 360p, FSR 3 shows ghosting and warped
+> edges in motion (first real play session on the 2060). Prefer `-Dlss performance` if you use it, or leave it off
+> while playing and judge for yourself.
    Override any of it with `-More @{ NAME = 'value' }`.
 4. **Close what you can** (browsers, Discord, launchers): every GB of RAM shows in the frame rate. RGB and
    motherboard tools count too: ASUS Armoury Crate's lighting helper alone took a quarter of a CPU core on the
@@ -107,7 +112,7 @@ What the launcher sets on a PC with a 6 GB card and up to 24 GB of RAM:
 | `VICTORY_INPLACE` / `_VIEW` | `3` / `2` | title memory read in place where it is one run: about 2 GB less RAM, no GPU cost |
 | `VICTORY_WINDOW_KB` | `256` | finer windows over title memory, less copied |
 | `VICTORY_WRITTEN_RANGE` | `1` | a title write drops only the copies it touches |
-| `VICTORY_CARD_BUFFERS_MB` / `SAMPLED_EVICT` | `1400` / `1` | more title buffers in VRAM, textures nobody samples let go to make room |
+| `VICTORY_CARD_BUFFERS_MB` | `1400` | more title buffers in VRAM |
 | `VICTORY_QUEUE_BATCH_MAX` / `RESIDENT_LATER` / `PROCESS_MEMORY` | `1024` / `1` / `0` | fewer lock rounds, no waits on residency, no memory walk every 5 s: CPU load 84 → 62 % |
 
 Beyond upstream, in the code:
