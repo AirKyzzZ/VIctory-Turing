@@ -270,6 +270,15 @@ foreach ($k in $menu.Keys) {
     if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
+# The scene at the DLSS mode's share of the output, its render size pinned there and the title's maximum render
+# size made the same (VICTORY_RENDER_SCALE, the app's native_1440p.rs; after Project-Echidna's play-nvidia.ps1).
+# Quality is the title's own 2/3 on both consoles (Series S renders 1280x720 for 1920x1080 by itself): no scale.
+# The ratios are DLSS's (balanced 0.58, not Echidna's 0.6), as the layer picks DLSS's mode by the render size.
+# -More @{VICTORY_RENDER_SCALE=''} leaves it out, -More @{VICTORY_RENDER_SCALE='0.45'} sets another.
+$renderScale = @{ balanced = '0.58'; performance = '0.5'; ultraperformance = '0.3333' }
+if (($settings.VICTORY_DLSS -eq '1' -or $settings.VICTORY_PC_FSR -eq '1') -and $renderScale.Contains("$($settings.VICTORY_DLSS_MODE)")) {
+    $settings.VICTORY_RENDER_SCALE = $renderScale["$($settings.VICTORY_DLSS_MODE)"]
+}
 # -More: a hashtable from a PowerShell window, or NAME=VALUE strings where one cannot be written
 # (Steam's launch options, and anything else that starts this with -File, hand the arguments over
 # as they were typed).
