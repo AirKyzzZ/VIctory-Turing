@@ -1027,19 +1027,22 @@ thread_local! {
 enum LegacyForm {
     Exact,
     Bounded,
+    Data,
     Ieee,
 }
 
 /// How `v_mul_legacy_f32` and its kin are written on hosts other than RDNA
 /// (`VICTORY_LEGACY_MUL`): `bounded`, the RDNA host's form (a plain product
 /// where neither factor can be an infinity or no number against a zero of the
-/// other, a zero then possibly of the other sign); `ieee`, a plain product
+/// other, a zero then possibly of the other sign); `data`, the same where the
+/// title's data is finite ([`Module::finite_data`]); `ieee`, a plain product
 /// always (0 x inf is NaN); unset, both factors tested for zero.
 fn legacy_form() -> LegacyForm {
     static FORM: std::sync::OnceLock<LegacyForm> = std::sync::OnceLock::new();
     *FORM.get_or_init(|| match std::env::var("VICTORY_LEGACY_MUL").as_deref().map(str::trim) {
         Ok("bounded") => LegacyForm::Bounded,
         Ok("ieee") => LegacyForm::Ieee,
+        Ok("data") => LegacyForm::Data,
         _ => LegacyForm::Exact,
     })
 }
@@ -4559,6 +4562,24 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         if legacy_form() == LegacyForm::Ieee {
             return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        if legacy_form() == LegacyForm::Data {
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
+            let (fa, fb) = (self.s.m.finite_data(a), self.s.m.finite_data(b));
+            if a == b || fa && fb {
+                return m;
+            }
+            let zero = self.s.m.f32(0);
+            let z = match (fa, fb) {
+                (true, _) => self.s.m.cmp(c, pred::OEQ, a, zero),
+                (_, true) => self.s.m.cmp(c, pred::OEQ, b, zero),
+                _ => {
+                    let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+                    let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+                    self.s.m.bin(c, Bin::Or, az, bz)
+                }
+            };
+            return self.s.m.select(c, z, zero, m);
         }
         if host_rdna() & super::rdna::LEGACY != 0 || legacy_form() == LegacyForm::Bounded {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
