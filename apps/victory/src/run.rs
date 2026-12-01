@@ -417,19 +417,6 @@ pub fn run(
     if let Some(why) = changed {
         println!("upscaling      {why}");
     }
-    // `VICTORY_RENDER_SCALE` (`native_1440p::render_scale`): only where DLSS or the PC
-    // upscaler takes the upscalings; the title's shipping FSR4 takes its Series S sizes alone.
-    let render_scale = match native_1440p::render_scale(std::env::var("VICTORY_RENDER_SCALE").ok().as_deref(), full_size_fits) {
-        Ok(Some(_)) if upscaler.is_none() || !(available.dlss || pc_mode) => {
-            println!("upscaling      VICTORY_RENDER_SCALE is left out: it needs DLSS (or the PC upscaler) taking the title's upscalings");
-            None
-        }
-        Ok(scale) => scale,
-        Err(why) => {
-            println!("upscaling      {why}");
-            None
-        }
-    };
     // What this card does for frame generation (also on the picture for the first seconds).
     for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {
         println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
@@ -450,12 +437,7 @@ pub fn run(
             "upscaling      DLSS {}, frame generation {}{}",
             if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
             if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
-            upscaler
-                .map(|m| match render_scale {
-                    Some(s) => format!(", scene at {s} of the output (VICTORY_RENDER_SCALE, in place of {}'s {})", m.name(), m.scale()),
-                    None => format!(", scene at the {} scale ({})", m.name(), m.scale()),
-                })
-                .unwrap_or_default()
+            upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
         );
     }
     // A folder in place of the executable: the title's executable in it (reading a folder
@@ -509,24 +491,16 @@ pub fn run(
         unsafe {
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
-        match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode, render_scale))) {
+        match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
-                let scale = render_scale.unwrap_or(mode.scale());
-                let [rw, rh] = [native_1440p::width(), native_1440p::height()].map(|v| (v as f32 * scale) as u32);
+                let [rw, rh] = mode.render_size([native_1440p::width(), native_1440p::height()]);
                 println!(
-                    "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({}{})",
+                    "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
                     native_1440p::width(),
                     native_1440p::height(),
-                    mode.name(),
-                    render_scale.map_or_else(String::new, |s| format!(", VICTORY_RENDER_SCALE {s}: render scale pinned, maximum render size the scaled one"))
+                    mode.name()
                 );
-                cfg.cache_subdir(&format!(
-                    "images/native-{}x{}-upscaler-{}{}-sdr",
-                    native_1440p::width(),
-                    native_1440p::height(),
-                    mode.name(),
-                    native_1440p::scale_tag(render_scale)
-                ))?
+                cfg.cache_subdir(&format!("images/native-{}x{}-upscaler-{}-sdr", native_1440p::width(), native_1440p::height(), mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
@@ -537,15 +511,10 @@ pub fn run(
             }
         }
     } else if let Some(mode) = upscaler {
-        match native_1440p::prepare_upscaler(&mut prepared, mode, render_scale) {
+        match native_1440p::prepare_upscaler(&mut prepared, mode) {
             Ok(()) => {
-                println!(
-                    "display        the title's output, scene at {} of it through its FidelityFX path ({}{})",
-                    render_scale.unwrap_or(mode.scale()),
-                    mode.name(),
-                    render_scale.map_or("", |_| ", VICTORY_RENDER_SCALE: render scale pinned, maximum render size the scaled one")
-                );
-                cfg.cache_subdir(&format!("images/upscaler-{}{}", mode.name(), native_1440p::scale_tag(render_scale)))?
+                println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
+                cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
             }
             Err(e) => {
                 println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");

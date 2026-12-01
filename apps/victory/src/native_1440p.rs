@@ -259,53 +259,6 @@ const SCALED_LOAD: u32 = 0x028e_f6b2;
 const STOCK_SCALED_LOAD: &str = "e218882c95d2e16163a409d55b3451519414eb87c4d6220785dc09852d4e14f4";
 /// The scale the scaled branch loads (shared with other code: not written).
 const UPSCALER_SCALE: u32 = 0x0615_d95c;
-/// The title's own scene scale is the larger of its minimum
-/// (`TEMPORAL_SCALE`, stored to `[rsi+0x90]`) and what its dynamic
-/// resolution picks each frame: `vmaxss xmm0, xmm0, [rsi+0x90]`. As
-/// `vmovss xmm0, [rsi+0x90]` the minimum is the scale.
-const TEMPORAL_MAX: u32 = 0x028f_1e87;
-const STOCK_TEMPORAL_MAX: &str = "aa8c91b3e037902d74ef6d5900f5180d113bc23b7fb55dc8b64686930843352a";
-const TEMPORAL_PINNED: [u8; 8] = [0xc5, 0xfa, 0x10, 0x86, 0x90, 0, 0, 0];
-/// The FidelityFX path's vtable slot 11, its maximum render size (a pointer
-/// to the function at `UPSCALER_MAX_SIZE`), and slot 10's function, the
-/// render size `UPSCALER_SIZING` is in.
-const UPSCALER_MAX_SLOT: u32 = 0x0630_0ba8;
-const UPSCALER_MAX_SIZE: u32 = 0x028e_f6f0;
-const UPSCALER_SIZE: u32 = 0x028e_f680;
-
-/// `VICTORY_RENDER_SCALE`: the scene's share of the output, 0.2 to 1.0, in
-/// place of the DLSS mode's. `Ok(None)` unset or empty; `Err` says why a
-/// value is refused. Above the title's own 2/3 the scene fits only where a
-/// full-size one does (`Mode::for_scene`).
-pub(super) fn render_scale(spec: Option<&str>, full_size_fits: bool) -> Result<Option<f32>, String> {
-    let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    let scale = spec
-        .parse::<f32>()
-        .ok()
-        .filter(|s| (0.2..=1.0).contains(s))
-        .ok_or_else(|| format!("VICTORY_RENDER_SCALE={spec}: expected a number from 0.2 to 1.0; the DLSS mode's scale instead"))?;
-    if scale > 2.0 / 3.0 + 1e-4 && !full_size_fits {
-        return Err(format!(
-            "VICTORY_RENDER_SCALE={spec}: a scene above 2/3 of the output has no room here (only Series X with the 1440p output); the DLSS mode's scale instead"
-        ));
-    }
-    Ok(Some(scale))
-}
-
-/// The FidelityFX quality mode the title notes for a scene at `scale`: the
-/// mode of the nearest ratio, `asked` on a tie.
-pub(super) fn noted_mode(asked: Mode, scale: f32) -> Mode {
-    [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance]
-        .into_iter()
-        .fold(asked, |best, m| if (m.scale() - scale).abs() < (best.scale() - scale).abs() { m } else { best })
-}
-
-/// What tells a patched image with a render scale from one without, in its folder's name.
-pub(super) fn scale_tag(scale: Option<f32>) -> String {
-    scale.map_or_else(String::new, |s| format!("-scale{s:.4}"))
-}
 
 /// `VICTORY_RENDERER_TEMPORAL=1`: the title's own temporal pass (renderer 6)
 /// every time, also where it takes its FidelityFX path without DLSS (Series
@@ -336,20 +289,7 @@ pub(super) fn prepare_temporal(image: &mut PreparedImage) -> Result<()> {
 /// From DexNom's fork (DexNom/VIctory, `apps/victory/src/native_1440p.rs`,
 /// `prepare_fsr_4k`, GPL-3.0-or-later), there for a 4K output; kept here
 /// with the 1440p one.
-///
-/// `render_scale` (`VICTORY_RENDER_SCALE`, [`render_scale`]) puts the scene
-/// at that share of the output in place of `mode`'s, pins the title's own
-/// scale to it (`TEMPORAL_MAX`: otherwise its dynamic resolution can only
-/// raise it) and makes the FidelityFX path's maximum render size the scaled
-/// one (`UPSCALER_MAX_SLOT`), so nothing is sized for more than is drawn.
-/// DLSS needs nothing more: it takes its mode from each upscaling's render
-/// size (`victory_gpu::streamline::plan::pick_mode`). From the render-scale
-/// levers of ZigZagBoi1/ScarlettPort (`runtime/victory`), as
-/// vitutu1/leonida-perf, ProjectLeonida/mandy and fauxn9/Project-Echidna
-/// carry them (`crates/leonida-loader/src/hooks.rs`, `render_scale_patches`,
-/// GPL-3.0-or-later); the same places of this build, its scale written as a
-/// literal of ours rather than looked up among the title's constants.
-pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode, render_scale: Option<f32>) -> Result<()> {
+pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<()> {
     ensure!(
         allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "the upscaler path is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
@@ -364,31 +304,19 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode, render_sca
         temporal == 2.0 / 3.0 || temporal == 1.0,
         "unexpected temporal scene scale {temporal} (stock 2/3, or 1 with the 1440p output)"
     );
-    let stock_max = (image.info.image_base + u64::from(UPSCALER_MAX_SIZE)).to_le_bytes();
-    if render_scale.is_some() {
-        ensure!(same(&field::<8>(image, TEMPORAL_MAX)?[..], STOCK_TEMPORAL_MAX), "unexpected temporal scale maximum");
-        ensure!(*field::<8>(image, UPSCALER_MAX_SLOT)? == stock_max, "unexpected upscaler maximum render size slot");
-    }
-    let scale = render_scale.unwrap_or(mode.scale());
-    let noted = render_scale.map_or(mode, |s| noted_mode(mode, s));
     // Renderer 7 every time it is asked (the console check has run).
     *field::<8>(image, RENDERER_SELECTION)? = [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90];
     // `mov eax, mode; mov [r14+0x90], eax; jmp scaled`.
-    *field::<14>(image, UPSCALER_SIZING)? = [0xb8, noted.ffx_mode(), 0, 0, 0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0xeb, 0x0a];
-    if scale != 2.0 / 3.0 {
+    *field::<14>(image, UPSCALER_SIZING)? = [0xb8, mode.ffx_mode(), 0, 0, 0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0xeb, 0x0a];
+    if mode != Mode::Quality {
         // The jump leaves the native branch unreached: its load's operand
         // becomes a literal of ours, which the scaled branch loads.
         let literal = NATIVE_LOAD + 4;
-        *field::<4>(image, literal)? = scale.to_le_bytes();
+        *field::<4>(image, literal)? = mode.scale().to_le_bytes();
         let displacement = literal as i32 - (SCALED_LOAD as i32 + 8);
         *field::<4>(image, SCALED_LOAD + 4)? = displacement.to_le_bytes();
     }
-    *field::<4>(image, TEMPORAL_SCALE)? = scale.to_le_bytes();
-    if render_scale.is_some() {
-        *field::<8>(image, TEMPORAL_MAX)? = TEMPORAL_PINNED;
-        // A pointer the loader relocates: written at the preferred base, as the file has it.
-        *field::<8>(image, UPSCALER_MAX_SLOT)? = (image.info.image_base + u64::from(UPSCALER_SIZE)).to_le_bytes();
-    }
+    *field::<4>(image, TEMPORAL_SCALE)? = mode.scale().to_le_bytes();
     Ok(())
 }
 
@@ -502,7 +430,7 @@ mod tests {
                 if native {
                     prepare(&mut image, false).unwrap();
                 }
-                prepare_upscaler(&mut image, mode, None).unwrap();
+                prepare_upscaler(&mut image, mode).unwrap();
                 assert_eq!(*field::<8>(&mut image, RENDERER_SELECTION).unwrap(), [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90]);
                 let sizing = *field::<14>(&mut image, UPSCALER_SIZING).unwrap();
                 assert_eq!(sizing[1], mode.ffx_mode());
@@ -516,66 +444,9 @@ mod tests {
                 // The shared constant stays as it was.
                 assert_eq!(*field::<4>(&mut image, UPSCALER_SCALE).unwrap(), (2.0f32 / 3.0).to_le_bytes());
                 // Patched once, refused.
-                assert!(prepare_upscaler(&mut image, mode, None).is_err());
+                assert!(prepare_upscaler(&mut image, mode).is_err());
             }
         }
-    }
-
-    /// With the retail executable (as above): a render scale goes to both
-    /// loads, pins the title's own scale and points the maximum render
-    /// size's slot at the render size's function.
-    #[test]
-    fn patches_a_render_scale() {
-        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
-            return;
-        };
-        let bytes = std::fs::read(path).unwrap();
-        for scale in [0.5f32, 0.4, 2.0 / 3.0] {
-            let mut image = victory_loader::prepare(&bytes).unwrap();
-            prepare_upscaler(&mut image, Mode::Quality, Some(scale)).unwrap();
-            let disp = i32::from_le_bytes(*field::<4>(&mut image, SCALED_LOAD + 4).unwrap());
-            let loaded = (SCALED_LOAD + 8).wrapping_add_signed(disp);
-            assert_eq!(f32::from_le_bytes(*field::<4>(&mut image, loaded).unwrap()), scale);
-            assert_eq!(f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap()), scale);
-            assert_eq!(*field::<8>(&mut image, TEMPORAL_MAX).unwrap(), TEMPORAL_PINNED);
-            let base = image.info.image_base;
-            assert_eq!(u64::from_le_bytes(*field::<8>(&mut image, UPSCALER_MAX_SLOT).unwrap()), base + u64::from(UPSCALER_SIZE));
-            assert_eq!(field::<14>(&mut image, UPSCALER_SIZING).unwrap()[1], noted_mode(Mode::Quality, scale).ffx_mode());
-        }
-    }
-
-    #[test]
-    fn render_scales_are_checked() {
-        assert_eq!(render_scale(None, false), Ok(None));
-        assert_eq!(render_scale(Some(" "), false), Ok(None));
-        assert_eq!(render_scale(Some("0.5"), false), Ok(Some(0.5)));
-        assert_eq!(render_scale(Some(" 0.3333 "), false), Ok(Some(0.3333)));
-        assert_eq!(render_scale(Some("0.6667"), false), Ok(Some(0.6667)));
-        assert_eq!(render_scale(Some("0.75"), true), Ok(Some(0.75)));
-        assert_eq!(render_scale(Some("1"), true), Ok(Some(1.0)));
-        for refused in ["0.1", "1.5", "half", "-0.5", "NaN"] {
-            assert!(render_scale(Some(refused), true).is_err(), "{refused}");
-        }
-        // Larger than the title's own scene: only where a full-size one fits.
-        assert!(render_scale(Some("0.75"), false).is_err());
-        assert!(render_scale(Some("1"), false).is_err());
-    }
-
-    #[test]
-    fn the_noted_mode_is_the_nearest_ratio() {
-        assert_eq!(noted_mode(Mode::Quality, 0.5), Mode::Performance);
-        assert_eq!(noted_mode(Mode::Quality, 0.3333), Mode::UltraPerformance);
-        assert_eq!(noted_mode(Mode::Quality, 0.6), Mode::Balanced);
-        assert_eq!(noted_mode(Mode::Performance, 0.6667), Mode::Quality);
-        assert_eq!(noted_mode(Mode::Quality, 0.9), Mode::Dlaa);
-        assert_eq!(noted_mode(Mode::Balanced, 0.58), Mode::Balanced);
-    }
-
-    #[test]
-    fn a_render_scale_has_a_folder_of_its_own() {
-        assert_eq!(scale_tag(None), "");
-        assert_eq!(scale_tag(Some(0.5)), "-scale0.5000");
-        assert_ne!(scale_tag(Some(0.5)), scale_tag(Some(0.58)));
     }
 
     /// With the retail executable (as above): the full-size scene changes
