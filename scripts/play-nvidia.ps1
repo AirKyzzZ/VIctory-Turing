@@ -177,6 +177,14 @@ $ramGb = try { (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhy
 if ($ramGb -gt 0 -and $ramGb -le 16.5) {
     $settings.VICTORY_WINDOW_KB = '1024'; $settings.VICTORY_WINDOW_TAILS = '1'
 }
+# 16 GB of RAM and a card of 6 GB or less: without these the world load ran out of memory (RTX 2060 rig, 2026-12-01).
+$vramMb = try { [int]((& nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1).Trim()) } catch { 0 }
+if ($ramGb -gt 0 -and $ramGb -le 16.5 -and $vramMb -gt 0 -and $vramMb -le 6200) {
+    $settings.VICTORY_TEXTURE_BUDGET_MB = '1500'; $settings.VICTORY_WINDOW_KB = '256'
+    $settings.VICTORY_INPLACE = '3'; $settings.VICTORY_INPLACE_VIEW = '2'
+    $settings.VICTORY_PORT_CONSTANTS = '1'; $settings.VICTORY_PORT_LIMIT_GB = '1024'
+    $settings.VICTORY_WRITTEN_RANGE = '1'
+}
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
