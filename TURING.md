@@ -12,13 +12,14 @@ performance.
 | | stock upstream | VIctory-Turing |
 |---|---|---|
 | world load | runs out of RAM, frames of 2-100 s | loads |
-| process memory at the world load | 17-18 GB | about 15 GB |
-| VRAM | 5.7 GB, over the 5.1 GB budget | 4.0-4.6 GB |
-| opening, steady | not reached | 7-9 fps for 20 min, no crash |
+| process memory at the world load | 17-18 GB | about 16-17 GB, 4 GB of RAM left free in the world |
+| VRAM | 5.7 GB, over the 5.1 GB budget | 4.8 GB |
+| opening, steady | not reached | 13 fps (77 ms a frame), no crash |
 | bottleneck | system RAM | GPU (95-100 % busy) |
 
-Not playable yet. The GPU now spends about 130 ms a frame on the title's own passes; the next work is making those
-cheaper on Turing.
+Not smooth yet. The GPU spends about 75 ms a frame on the title's own passes; the next work is making those
+cheaper on Turing. Renderer port 1 (`VICTORY_PORT_CONSTANTS`) saves about 1 GB of RAM but leaves the title's buffers
+in the PC's memory, where the card reads them over the bus: 133 ms of GPU work a frame with it, 77 without.
 
 ## Before you run it on 16 GB of RAM
 
@@ -32,7 +33,7 @@ cheaper on Turing.
 |---|---|---|
 | `VICTORY_TEXTURE_BUDGET_MB` | 1500 | keeps texture copies under a hard cap so the card stays under budget |
 | `VICTORY_INPLACE`, `VICTORY_INPLACE_VIEW` | 3, 2 | title memory read in place instead of copied where it is one run |
-| `VICTORY_PORT_CONSTANTS`, `VICTORY_PORT_LIMIT_GB` | 1, 1024 | renderer port 1 on, above 4 GiB too |
+| `VICTORY_PORT_CONSTANTS` | 0 | renderer port 1 off: the card reads its buffers from VRAM, not over the bus |
 | `VICTORY_WINDOW_KB` | 256 | copies of title memory on a 256 KiB grid |
 | `VICTORY_WRITTEN_RANGE` | 1 | a title write drops only the refreshed copies it meets |
 
@@ -48,6 +49,9 @@ cheaper on Turing.
   (from [ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort) `3c0553e`, `77f518f`).
 - Placed-twin copies across BC format families through a buffer, fixing "a host command list did not close"
   (upstream PR #4080 by ShalakZ, not merged upstream yet).
+- `VICTORY_TEXTURE_MAX` (texture size cap) and `VICTORY_STAGING_RAM_RESERVE_MB` (no texture staging ahead of need
+  under that much free RAM), from [Project-Echidna](https://github.com/fauxn9/Project-Echidna). Off by default: on 6 GB
+  cards textures already take VRAM level by level, and the cap measured no gain here.
 - The process memory line counts the 32 MiB slabs the NVIDIA driver allocates and no longer counts the title's
   section views as named private bytes (upstream PR #4204).
 
