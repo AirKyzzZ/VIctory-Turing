@@ -177,9 +177,9 @@ $ramGb = try { (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhy
 if ($ramGb -gt 0 -and $ramGb -le 16.5) {
     $settings.VICTORY_WINDOW_KB = '1024'; $settings.VICTORY_WINDOW_TAILS = '1'
 }
-# 16 GB of RAM and a card of 6 GB or less: without these the world load ran out of memory (RTX 2060 rig, 2026-12-01).
+# Up to 24 GB of RAM and a card of 6 GB or less: without these the world load ran out of memory (RTX 2060 rig, 2026-12-01; a 20 GB RTX 3050 laptop paged with 0.2 GB free).
 $vramMb = try { [int]((& nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1).Trim()) } catch { 0 }
-if ($ramGb -gt 0 -and $ramGb -le 16.5 -and $vramMb -gt 0 -and $vramMb -le 6200) {
+if ($ramGb -gt 0 -and $ramGb -le 24.5 -and $vramMb -gt 0 -and $vramMb -le 6200) {
     $settings.VICTORY_TEXTURE_BUDGET_MB = '1500'; $settings.VICTORY_WINDOW_KB = '256'
     $settings.VICTORY_INPLACE = '3'; $settings.VICTORY_INPLACE_VIEW = '2'
     # Port 1 left the title's buffers in the PC's memory: the card read them over the bus, 132 -> 77 ms of GPU a frame without it (T13 vs T23).

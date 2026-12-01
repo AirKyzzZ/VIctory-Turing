@@ -80,7 +80,7 @@ Playable, not smooth yet. Full numbers and the switches behind them: [TURING.md]
    ```powershell
    .\scripts\play-nvidia.ps1 -Exe '<your title exe>' -SeriesS -Dlss performance -Fps 30
    ```
-   On a PC with 16 GB of RAM and a card of 6 GB or less, the launcher applies the tuned set below by itself.
+   On a PC with up to 24 GB of RAM and a card of 6 GB or less, the launcher applies the tuned set below by itself.
    Override any of it with `-More @{ NAME = 'value' }`.
 4. **Close what you can** (browsers, Discord, launchers): every GB of RAM shows in the frame rate.
 
@@ -89,7 +89,7 @@ Playable, not smooth yet. Full numbers and the switches behind them: [TURING.md]
 
 ## What's tuned
 
-What the launcher sets on a 16 GB / 6 GB PC:
+What the launcher sets on a PC with a 6 GB card and up to 24 GB of RAM:
 
 | Switch | Value | Why |
 |---|---|---|
