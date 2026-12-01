@@ -84,6 +84,8 @@ Playable, not smooth yet. Full numbers and the switches behind them: [TURING.md]
    For smoother motion, add FSR 3 frame generation (works on RTX 20): run `.\Get-AMD-FSR.cmd` once, then add
    `-FrameGen -FgType fsr`. On the RTX 2060 that shows 24-25 fps from 12-13 rendered; input still responds at the
    rendered rate.
+   `-Dlss ultraperformance` renders the scene at a third of the output (360p for 1080p): 77 -> 72 ms a frame on the
+   2060, softer picture. With frame generation on top that is about 28 fps on screen.
    Override any of it with `-More @{ NAME = 'value' }`.
 4. **Close what you can** (browsers, Discord, launchers): every GB of RAM shows in the frame rate. RGB and
    motherboard tools count too: ASUS Armoury Crate's lighting helper alone took a quarter of a CPU core on the
