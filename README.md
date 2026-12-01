@@ -14,7 +14,7 @@ RTX 20 series · 6 GB of VRAM · 16 GB of RAM
 ![RAM](https://img.shields.io/badge/RAM-16%20GB-informational?style=flat-square)
 ![OS](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4?style=flat-square&logo=windows&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-1.98-b7410e?style=flat-square&logo=rust&logoColor=white)
-![Status](https://img.shields.io/badge/open%20world-13%20fps%20%E2%86%92%2030-orange?style=flat-square)
+![Status](https://img.shields.io/badge/open%20world-14%20fps%20%E2%86%92%2030-orange?style=flat-square)
 
 [Quick start](#quick-start) · [Where it stands](#where-it-stands) · [What's tuned](#whats-tuned) · [Roadmap](#roadmap-to-30-fps) · [Contribute](#contribute)
 
@@ -41,21 +41,21 @@ xychart-beta
     title "Open world, frames per second (RTX 2060 6 GB, 16 GB RAM)"
     x-axis ["Stock upstream", "RAM fixes", "Port 1 off", "Target"]
     y-axis "fps" 0 --> 30
-    bar [0, 8, 13, 30]
+    bar [0, 8, 14, 30]
 ```
 
 ```mermaid
 xychart-beta
     title "GPU work per frame, ms (lower is better, 30 fps = 33 ms)"
-    x-axis ["Port 1 on", "Port 1 off", "Target"]
+    x-axis ["Port 1 on", "Port 1 off", "Translator fixes", "Target"]
     y-axis "ms" 0 --> 140
-    bar [133, 77, 33]
+    bar [133, 78, 71, 33]
 ```
 
 | | Stock upstream | VIctory-Turing |
 |---|---|---|
 | World load | runs out of RAM, frames of 2-100 s | loads |
-| Open world, steady | not reached | **13 fps** (77 ms a frame), no crash in 10+ min |
+| Open world, steady | not reached | **14 fps** (74 ms a frame), no crash in 10+ min |
 | VRAM | 5.7 GB, over the 5.1 GB budget | 4.8 GB |
 | RAM left free in the world | none, constant paging | about 4 GB |
 | What limits a frame | system RAM | GPU, 93 % busy across ~1,000 shader passes |
@@ -82,7 +82,9 @@ Playable, not smooth yet. Full numbers and the switches behind them: [TURING.md]
    ```
    On a PC with up to 24 GB of RAM and a card of 6 GB or less, the launcher applies the tuned set below by itself.
    Override any of it with `-More @{ NAME = 'value' }`.
-4. **Close what you can** (browsers, Discord, launchers): every GB of RAM shows in the frame rate.
+4. **Close what you can** (browsers, Discord, launchers): every GB of RAM shows in the frame rate. RGB and
+   motherboard tools count too: ASUS Armoury Crate's lighting helper alone took a quarter of a CPU core on the
+   test PC.
 
 > [!TIP]
 > The title waits on its start screen: press <kbd>Enter</kbd> once the window shows.
@@ -98,6 +100,8 @@ What the launcher sets on a PC with a 6 GB card and up to 24 GB of RAM:
 | `VICTORY_INPLACE` / `_VIEW` | `3` / `2` | title memory read in place where it is one run: about 2 GB less RAM, no GPU cost |
 | `VICTORY_WINDOW_KB` | `256` | finer windows over title memory, less copied |
 | `VICTORY_WRITTEN_RANGE` | `1` | a title write drops only the copies it touches |
+| `VICTORY_CARD_BUFFERS_MB` / `SAMPLED_EVICT` | `1400` / `1` | more title buffers in VRAM, textures nobody samples let go to make room |
+| `VICTORY_QUEUE_BATCH_MAX` / `RESIDENT_LATER` / `PROCESS_MEMORY` | `1024` / `1` / `0` | fewer lock rounds, no waits on residency, no memory walk every 5 s: CPU load 84 → 62 % |
 
 Beyond upstream, in the code:
 
@@ -132,7 +136,9 @@ split on a PC, and a 64-lane RDNA2 wave becomes two 32-lane NVIDIA warps. Detail
 - [x] GPU stalls on reads over PCIe removed (8 → 13 fps)
 - [x] Launcher detects a 6 GB / 16 GB PC and tunes itself
 - [ ] Frame replay on the rig, to test translator changes in seconds instead of 12-minute runs
-- [ ] Cheaper translated shaders on 32-lane NVIDIA warps (the remaining 77 ms is spread across ~1,000 passes)
+- [x] Cheaper legacy multiplies and 4-wide loads in the translator (78 → 71 ms of GPU a frame)
+- [ ] Cheaper translated shaders on 32-lane NVIDIA warps (the remaining ~71 ms is spread across ~1,000 passes)
+- [ ] Cut the CPU's frame preparation (55 ms) and list translation, which saturate a 6-core CPU
 - [ ] Shorter world load, less paging
 - [ ] **30 fps steady**
 

@@ -185,6 +185,9 @@ if ($ramGb -gt 0 -and $ramGb -le 24.5 -and $vramMb -gt 0 -and $vramMb -le 6200) 
     # Port 1 left the title's buffers in the PC's memory: the card read them over the bus, 132 -> 77 ms of GPU a frame without it (T13 vs T23).
     $settings.VICTORY_PORT_CONSTANTS = '0'
     $settings.VICTORY_WRITTEN_RANGE = '1'
+    # More title buffers on the card, unsampled textures let go for them, fewer lock rounds, no residency waits, no 5 s memory walk: 77.1 -> 74.5 ms a frame, CPU 84 -> 62 % (T35 vs T38).
+    $settings.VICTORY_CARD_BUFFERS_MB = '1400'; $settings.VICTORY_SAMPLED_EVICT = '1'; $settings.VICTORY_QUEUE_BATCH_MAX = '1024'
+    $settings.VICTORY_RESIDENT_LATER = '1'; $settings.VICTORY_PROCESS_MEMORY = '0'
 }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
