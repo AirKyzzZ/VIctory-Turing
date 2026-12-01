@@ -2296,15 +2296,30 @@ pub(crate) fn evict_slots(resource: usize, raw: usize, slots: &[EvictionSlot]) -
 /// which a draw's table showed after frame `cutoff`
 /// ([`host::HostHeap::slots_showing`]), with those slots and whether one of
 /// them is picked by index. A window a dynamic or sampler slot shows is left out.
-/// `let_go_copies_in` asks the same of title buffers' copies (`VICTORY_COPY_EVICT`).
 #[cfg(windows)]
 pub(crate) fn evictable_window_slots(
     raws: &std::collections::HashSet<usize>,
     frame: u64,
     cutoff: u64,
 ) -> std::collections::HashMap<usize, (Vec<EvictionSlot>, bool)> {
+    let (mut found, blocked) = window_slots(raws, frame, cutoff);
+    found.retain(|raw, _| !blocked.contains_key(raw));
+    found
+}
+
+/// [`evictable_window_slots`] before the blocked ones are left out, and those,
+/// each with whether a draw's table showed one of its slots after `cutoff`
+/// (else a dynamic or sampler slot shows it). For `crate::shadow`'s
+/// `let_go_copies_in` (`VICTORY_COPY_EVICT`), which counts why.
+#[cfg(windows)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn window_slots(
+    raws: &std::collections::HashSet<usize>,
+    frame: u64,
+    cutoff: u64,
+) -> (std::collections::HashMap<usize, (Vec<EvictionSlot>, bool)>, std::collections::HashMap<usize, bool>) {
     let mut found: std::collections::HashMap<usize, (Vec<EvictionSlot>, bool)> = std::collections::HashMap::new();
-    let mut blocked = std::collections::HashSet::new();
+    let mut blocked: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
     {
         // (The heaps stay while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -2315,7 +2330,7 @@ pub(crate) fn evictable_window_slots(
             };
             for (index, raw, key, ok, lately, indexed) in host.slots_showing(raws, frame, cutoff) {
                 if lately || (!ok && !indexed) {
-                    blocked.insert(raw);
+                    *blocked.entry(raw).or_default() |= lately;
                     continue;
                 }
                 let entry = found.entry(raw).or_default();
@@ -2324,8 +2339,7 @@ pub(crate) fn evictable_window_slots(
             }
         }
     }
-    found.retain(|raw, _| !blocked.contains(raw));
-    found
+    (found, blocked)
 }
 
 /// Puts the slots [`evictable_window_slots`] found showing host window `raw`
