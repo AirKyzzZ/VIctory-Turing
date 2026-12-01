@@ -1023,6 +1023,27 @@ thread_local! {
 }
 
 /// The bits of [`super::rdna`] that count on this host.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyForm {
+    Exact,
+    Bounded,
+    Ieee,
+}
+
+/// How `v_mul_legacy_f32` and its kin are written on hosts other than RDNA
+/// (`VICTORY_LEGACY_MUL`): `bounded`, the RDNA host's form (a plain product
+/// where neither factor can be an infinity or no number against a zero of the
+/// other, a zero then possibly of the other sign); `ieee`, a plain product
+/// always (0 x inf is NaN); unset, both factors tested for zero.
+fn legacy_form() -> LegacyForm {
+    static FORM: std::sync::OnceLock<LegacyForm> = std::sync::OnceLock::new();
+    *FORM.get_or_init(|| match std::env::var("VICTORY_LEGACY_MUL").as_deref().map(str::trim) {
+        Ok("bounded") => LegacyForm::Bounded,
+        Ok("ieee") => LegacyForm::Ieee,
+        _ => LegacyForm::Exact,
+    })
+}
+
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_RDNA.get() {
@@ -4536,7 +4557,10 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
+        if legacy_form() == LegacyForm::Ieee {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        if host_rdna() & super::rdna::LEGACY != 0 || legacy_form() == LegacyForm::Bounded {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
