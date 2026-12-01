@@ -2519,6 +2519,14 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        // A packed program's console grid: set by its dispatch (`pack_of`); until then no
+        // console group, so every thread leaves.
+        if matches!(
+            kind,
+            victory_shader::emit::USER_PACK_X | victory_shader::emit::USER_PACK_Y | victory_shader::emit::USER_PACK_GROUPS
+        ) {
+            return 0;
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -5132,8 +5140,26 @@ impl State {
         {
             crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
+        if pack_broken(p) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // A program translated to run several console groups to a host group
+        // (`VICTORY_GROUP_PACK`): the host runs the groups in fewer, told the console's grid.
+        let [hx, hy, hz] = match pack_of(p) {
+            Some(pack) => {
+                let (host, words) = victory_shader::emit::pack_grid([x, y, z], pack.k);
+                for (word, value) in pack.words.into_iter().zip(words) {
+                    // SAFETY: an open list; the root signature has the word.
+                    unsafe { list.list.SetComputeRoot32BitConstant(pack.param, value, word) };
+                }
+                once!(pipeline = p.name, k = pack.k, "a packed program dispatched (VICTORY_GROUP_PACK)");
+                host
+            }
+            None => [x, y, z],
+        };
         // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        unsafe { list.list.Dispatch(hx, hy, hz) };
         if crate::barstat::on() {
             let access = self.barstat_access(p, true);
             self.bar.dispatch(access, false);
@@ -7029,10 +7055,21 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("ei.lookup", &mut mark);
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
+        // A program translated to run several console groups to a host group
+        // (`VICTORY_GROUP_PACK`): its records are clamped on their own, into records of the
+        // console's grid and the host's dispatch, for a signature that sets the grid's words.
+        let pack = if kind == DISPATCH { pack_of(p) } else { None };
+        if kind == DISPATCH && pack_broken(p) {
+            why("a packed program whose grid words cannot be set");
+            return false;
+        }
+        let signature = match pack {
+            Some(pack) => pack_signature(&p.root, pack),
+            None => matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+                .then(|| host_signature(kind, stride))
+                .flatten(),
+        };
+        let Some(signature) = signature else {
             why("no host signature");
             return false;
         };
@@ -7041,7 +7078,7 @@ impl State {
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch = if pack.is_none() && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, (arguments, len), kind)
         } else {
@@ -7111,7 +7148,9 @@ impl State {
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
                 let wait = self.wait_needed(list);
-                let bounded = if windowed && records > 1 {
+                let bounded = if let Some(pack) = pack {
+                    crate::indirect::bound_packed(list, (&args.buffer, offset), count_arg, (step, records), pack.k, wait)
+                } else if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records), wait)
                 } else {
                     crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records), wait)
@@ -7145,7 +7184,7 @@ impl State {
             kind,
             pipeline: p.pso.as_raw() as usize,
             single: max == 1 && count.is_none(),
-            alone: crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2,
+            alone: crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2 || pack.is_some(),
             clamped,
             epoch: list.epoch(),
             buffer: bounded.as_raw() as usize,
@@ -7332,6 +7371,90 @@ fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
     Some((param, word.index))
 }
 
+/// A compute program translated to run `k` console groups to a host group
+/// (`victory_shader::emit::USER_PACK_X`, `VICTORY_GROUP_PACK`): where its console grid goes.
+/// (From ProjectLeonida/mandy 971b5ae034 via fauxn9/Project-Echidna.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PackWords {
+    pub k: u32,
+    /// The root parameter of the user data.
+    pub param: u32,
+    /// The dwords in it of the grid's X, Y and groups in all.
+    pub words: [u32; 3],
+}
+
+/// The packing of the compute pipeline `p`'s program, if it has one and its grid can be set.
+/// With the switch off no translation is packed (the shader cache keys on it): nothing is looked
+/// at.
+fn pack_of(p: &HostPipeline) -> Option<PackWords> {
+    if victory_shader::emit::group_pack() < 2 {
+        return None;
+    }
+    let stage = p.stages.first().filter(|_| p.compute)?;
+    let (param, _) = stage.user_data?;
+    pack_words(&stage.translated().host.user_data, param)
+}
+
+/// Whether the compute pipeline `p`'s program carries any of the console grid's words but its
+/// dispatches cannot set the grid ([`pack_of`]), so that every thread of it would leave at once:
+/// it is not run.
+fn pack_broken(p: &HostPipeline) -> bool {
+    use victory_shader::emit::{USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y};
+    if victory_shader::emit::group_pack() < 2 {
+        return false;
+    }
+    let Some(stage) = p.stages.first().filter(|_| p.compute) else {
+        return false;
+    };
+    let packed = stage.translated().host.user_data.iter().any(|u| {
+        matches!(u.root, RootType::Other(kind) if kind == USER_PACK_X || kind == USER_PACK_Y || kind == USER_PACK_GROUPS)
+    });
+    if !packed || pack_of(p).is_some() {
+        return false;
+    }
+    once!(pipeline = p.name, "a packed program whose grid words cannot be set: its dispatches are dropped (VICTORY_GROUP_PACK)");
+    true
+}
+
+/// [`pack_of`] for a program's user-data words, its user data in root parameter `param`: all
+/// three grid words, with the one `k` (their metadata `dword`) of 2 or more. Pure.
+fn pack_words(user_data: &[UserData], param: u32) -> Option<PackWords> {
+    use victory_shader::emit::{USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y};
+    let find = |kind: u32| user_data.iter().find(|u| u.root == RootType::Other(kind));
+    let (x, y, all) = (find(USER_PACK_X)?, find(USER_PACK_Y)?, find(USER_PACK_GROUPS)?);
+    let k = x.dword;
+    (k >= 2 && y.dword == k && all.dword == k).then_some(PackWords { k, param, words: [x.index, y.index, all.index] })
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+    use victory_shader::emit::{USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, pack_grid};
+
+    fn word(kind: u32, index: u32, k: u32) -> UserData {
+        UserData { index, slot: 0, root: RootType::Other(kind), dword: k }
+    }
+
+    #[test]
+    fn a_packed_programs_grid_words_are_found_with_its_packing() {
+        let words = [word(USER_PACK_X, 5, 4), word(USER_PACK_Y, 6, 4), word(USER_PACK_GROUPS, 7, 4)];
+        assert_eq!(pack_words(&words, 3), Some(PackWords { k: 4, param: 3, words: [5, 6, 7] }));
+        // (one of them missing, or not one packing, or no packing at all: none)
+        assert_eq!(pack_words(&words[..2], 3), None);
+        assert_eq!(pack_words(&[word(USER_PACK_X, 5, 4), word(USER_PACK_Y, 6, 2), word(USER_PACK_GROUPS, 7, 4)], 3), None);
+        assert_eq!(pack_words(&[word(USER_PACK_X, 5, 1), word(USER_PACK_Y, 6, 1), word(USER_PACK_GROUPS, 7, 1)], 3), None);
+        assert_eq!(pack_words(&[], 3), None);
+    }
+
+    #[test]
+    fn a_packed_dispatch_runs_its_groups_in_fewer() {
+        assert_eq!(pack_grid([57_600, 1, 1], 4), ([14_400, 1, 1], [57_600, 1, 57_600]));
+        assert_eq!(pack_grid([240, 135, 1], 2), ([16_200, 1, 1], [240, 135, 32_400]));
+        assert_eq!(pack_grid([3, 1, 1], 4), ([1, 1, 1], [3, 1, 3]));
+        assert_eq!(pack_grid([0, 1, 1], 4), ([0, 1, 1], [0, 1, 0]));
+    }
+}
+
 #[cfg(test)]
 mod thread_tests {
     use super::*;
@@ -7403,6 +7526,55 @@ fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignat
             cache.push((key, sig));
         }
     });
+    Some(sig)
+}
+
+/// The host command signature of an indirect dispatch of a program run `pack.k` console groups
+/// to a host group: the three dwords of the console's grid set as root constants (one argument
+/// each, so they need not be consecutive in the user data), then the dispatch,
+/// [`crate::indirect::PACKED_STRIDE`] bytes a record (`crate::indirect::bound_packed`). One for
+/// each root signature and place of the words, made once and kept with the root signature it
+/// was made for (the key holds its address).
+fn pack_signature(root: &ID3D12RootSignature, pack: PackWords) -> Option<&'static ID3D12CommandSignature> {
+    type Entry = ((usize, u32, [u32; 3]), ID3D12RootSignature, &'static ID3D12CommandSignature);
+    static MADE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+    let key = (root.as_raw() as usize, pack.param, pack.words);
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, _, s)) = made.iter().find(|(k, ..)| *k == key) {
+        return Some(s);
+    }
+    let constant = |word: u32| D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+        Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+            Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                RootParameterIndex: pack.param,
+                DestOffsetIn32BitValues: word,
+                Num32BitValuesToSet: 1,
+            },
+        },
+    };
+    let arguments = [
+        constant(pack.words[0]),
+        constant(pack.words[1]),
+        constant(pack.words[2]),
+        D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: crate::indirect::PACKED_STRIDE,
+        NumArgumentDescs: arguments.len() as u32,
+        pArgumentDescs: arguments.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut signature: Option<ID3D12CommandSignature> = None;
+    // SAFETY: a description of four arguments that outlives the call; the root signature is the
+    // pipeline's, of which the root constants named are a parameter.
+    let result = unsafe { crate::host::host()?.device.CreateCommandSignature(&desc, root, &mut signature) };
+    if let Err(e) = result {
+        once!(error = %e, ?pack, "host command signature of a packed dispatch refused: its indirect dispatches are dropped");
+        return None;
+    }
+    let sig: &'static ID3D12CommandSignature = Box::leak(Box::new(signature?));
+    made.push((key, root.clone(), sig));
     Some(sig)
 }
 

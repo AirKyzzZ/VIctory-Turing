@@ -48,7 +48,11 @@ pub(crate) mod batch;
 pub(crate) mod merge;
 
 const SOURCE: &str = r#"
+#ifdef PACKED
+#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#else
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#endif
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
@@ -59,6 +63,13 @@ cbuffer Record : register(b0) {
     // run is left empty and costs nothing.
     uint has_count;
     uint count_offset;
+#ifdef PACKED
+    // Dispatches of a program that runs this many console groups to a host group
+    // (`victory_shader::emit::pack_grid`): each record is written as the three dwords of the
+    // console's grid (X, Y, groups in all) and the host's dispatch, PACKED_STRIDE bytes whatever
+    // the title's stride (`bound_packed`).
+    uint pack;
+#endif
 };
 ByteAddressBuffer src_args : register(t0);
 ByteAddressBuffer count_buf : register(t1);
@@ -94,7 +105,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // and store nothing.
     bool active = id.x < eff_count;
     uint src_at = args_offset + id.x * stride;
+#ifdef PACKED
+    uint dst_at = id.x * PACKED_STRIDE;
+#else
     uint dst_at = id.x * stride;
+#endif
     uint cost = 0;
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
@@ -222,10 +237,20 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (over) {
             groups = uint3(0, 0, 0);
         }
+#ifdef PACKED
+        // (below 2^20 groups in all: GROUPS)
+        uint total = groups.x * groups.y * groups.z;
+        uint n = (total + pack - 1u) / pack;
+        uint hx = min(n, 65535u);
+        uint hy = n == 0u ? 1u : (n + hx - 1u) / hx;
+        dst_args.Store3(dst_at, uint3(groups.x, groups.y, total));
+        dst_args.Store3(dst_at + 12u, uint3(hx, hy, 1u));
+#else
         dst_args.Store3(dst_at, groups);
         for (uint off = 12; off < stride; off += 4) {
             dst_args.Store(dst_at + off, src_args.Load(src_at + off));
         }
+#endif
     }
 }
 "#;
@@ -394,7 +419,7 @@ pub(crate) fn bound(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, (false, wait)).then_some(dst)
+    clamp_into(list, c, &dst, budget, src, count, spec, (false, wait, 0)).then_some(dst)
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -415,7 +440,52 @@ pub(crate) fn bound_ahead(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, (true, wait)).then_some(dst)
+    clamp_into(list, c, &dst, budget, src, None, spec, (true, wait, 0)).then_some(dst)
+}
+
+/// The bytes of a record [`bound_packed`] writes: the console's grid (X, Y, groups in all), then
+/// the host's dispatch.
+pub(crate) const PACKED_STRIDE: u32 = 24;
+
+/// [`bound`] for the dispatch records (`stride` bytes apart, up to `records`) of a program
+/// translated to run `k` console groups to a host group (`VICTORY_GROUP_PACK`,
+/// `victory_shader::emit::pack_grid`): each record is clamped as a dispatch is, then written as
+/// the three dwords of the console's grid and the host's dispatch, [`PACKED_STRIDE`] bytes
+/// apart, for a command signature of three root constants and a dispatch
+/// (`crate::draw::pack_signature`). By a clamp of its own, made aside as the others are: until
+/// it is made, `None` (the execution is dropped, as every indirect one is before its clamp).
+/// (From ProjectLeonida/mandy 971b5ae034 via fauxn9/Project-Echidna, where it is a word of the
+/// batched clamp's job too; here packed records are never batched.)
+pub(crate) fn bound_packed(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (stride, records): (u32, u32),
+    k: u32,
+    wait: bool,
+) -> Option<ID3D12Resource> {
+    let spec = (2, stride, records);
+    validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let bytes = u64::from(PACKED_STRIDE) * u64::from(records);
+    let (c, budget, dst) = (packed_clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    clamp_into(list, c, &dst, budget, src, count, spec, (false, wait, k.max(2))).then_some(dst)
+}
+
+/// The clamp of [`bound_packed`]: [`SOURCE`] with `PACKED` defined.
+fn packed_clamp() -> Option<&'static Clamp> {
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    crate::host::made_aside(&CLAMP, &ASKED, "victory-pack-clamp", || {
+        let source = format!("#define PACKED 1\n#define PACKED_STRIDE {PACKED_STRIDE}u\n{SOURCE}");
+        let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, &source));
+        match made {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!(error = %e, "no argument clamp for packed programs: their indirect dispatches are dropped");
+                None
+            }
+        }
+    })
 }
 
 /// [`record_clamp`] into `list`'s scratch buffer `dst`, from the state
@@ -430,10 +500,10 @@ fn clamp_into(
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
-    (ahead, wait): (bool, bool),
+    (ahead, wait, pack): (bool, bool, u32),
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp(c, &list.list, (dst, before), budget, src, count, spec, (ahead, wait));
+    let recorded = record_clamp(c, &list.list, (dst, before), budget, src, count, spec, (ahead, wait, pack));
     if recorded {
         list.indirect_readable(dst);
     }
@@ -457,10 +527,11 @@ fn record_clamp_as(
     spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
-    record_clamp(c, l, dst, budget, src, count, spec, (ahead, true))
+    record_clamp(c, l, dst, budget, src, count, spec, (ahead, true, 0))
 }
 
-/// [`record_clamp_as`], with the pre-clamp scoped UAV waits only if `wait`.
+/// [`record_clamp_as`], with the pre-clamp scoped UAV waits only if `wait`; `pack` over 1:
+/// the packed clamp's records ([`bound_packed`]), whose root constants are one more.
 #[allow(clippy::too_many_arguments)]
 fn record_clamp(
     c: &Clamp,
@@ -470,7 +541,7 @@ fn record_clamp(
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
-    (ahead, wait): (bool, bool),
+    (ahead, wait, pack): (bool, bool, u32),
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -515,7 +586,8 @@ fn record_clamp(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
+    let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset, pack];
+    let words = if pack > 1 { 7 } else { 6 };
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
@@ -551,7 +623,7 @@ fn record_clamp(
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(0, words, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
