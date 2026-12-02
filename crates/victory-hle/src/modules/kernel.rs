@@ -769,17 +769,36 @@ pub extern "system" fn GetCommandLineW() -> *const u16 {
 /// process runs above normal, and a title thread at "highest" or "time
 /// critical" would be level with or above the normal threads of another program
 /// in the high class that must not wait for us.
-fn title_priority(asked: i32, raise: bool, cap: bool) -> i32 {
+///
+/// `most` holds "above normal" and "highest" asks, but not time critical
+/// ones (the sound): the title's workers wait by spinning, and with most
+/// processors taken by them at "highest" the threads they wait for did not
+/// run (freezes of 5 to 15 s, from caiocpl/victory-low-end 738b5f9).
+fn title_priority(asked: i32, raise: bool, cap: bool, most: i32) -> i32 {
     const IDLE: i32 = -15;
     const LOWEST: i32 = -2;
     const BELOW_NORMAL: i32 = -1;
     const NORMAL: i32 = 0;
+    const HIGHEST: i32 = 2;
     const TIME_CRITICAL: i32 = 15;
     match asked {
         IDLE..=LOWEST if raise => BELOW_NORMAL,
         1..=TIME_CRITICAL if cap => NORMAL,
+        1..=HIGHEST => asked.min(most),
         other => other,
     }
+}
+
+/// `VICTORY_TITLE_PRIORITY_MAX=<0..2>`: the most a title thread gets but
+/// for time critical ones; 2, all it asks for, when not set.
+fn title_priority_max() -> i32 {
+    static MOST: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_TITLE_PRIORITY_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(2, |v| v.clamp(0, 2))
+    })
 }
 
 /// Whether idle and lowest asks are raised, and asks above normal held at
@@ -889,9 +908,10 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         .get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
     let startup = startup_window();
     let (mut raise, cap) = priority_rules(as_set, startup, run_time());
+    let most = title_priority_max();
     if raise
         && as_set
-        && title_priority(priority, true, cap) != title_priority(priority, false, cap)
+        && title_priority(priority, true, cap, most) != title_priority(priority, false, cap, most)
     {
         // Raised for startup only: kept to be given back, unless that was
         // done already.
@@ -915,7 +935,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             raised.push((kept as usize, priority));
         }
     }
-    let given = title_priority(priority, raise, cap);
+    let given = title_priority(priority, raise, cap, most);
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     if !asked.contains(&priority) {
         asked.push(priority);
@@ -1668,9 +1688,14 @@ mod tests {
     fn no_title_thread_waits_for_idle_processors() {
         let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15]
             .into_iter()
-            .map(|p| title_priority(p, true, false))
+            .map(|p| title_priority(p, true, false, 2))
             .collect();
         assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
+        let held: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15]
+            .into_iter()
+            .map(|p| title_priority(p, true, false, 0))
+            .collect();
+        assert_eq!(held, [-1, -1, -1, 0, 0, 0, 15]);
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
         std::thread::spawn(|| {
             // SAFETY: plain calls on this thread.
@@ -1695,7 +1720,7 @@ mod tests {
         let given = |as_set, startup, elapsed: u64| -> Vec<i32> {
             let (raise, cap) = priority_rules(as_set, startup, Duration::from_secs(elapsed));
             asks.iter()
-                .map(|&p| title_priority(p, raise, cap))
+                .map(|&p| title_priority(p, raise, cap, 2))
                 .collect()
         };
         // Neither switch: raised, the rest as asked.
