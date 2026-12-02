@@ -113,7 +113,7 @@ What the launcher sets on a PC with a 6 GB card and up to 24 GB of RAM:
 | `VICTORY_PORT_CONSTANTS` | `0` | Renderer port 1 off: the card reads the title's buffers from VRAM, not over PCIe. **133 → 77 ms** of GPU a frame |
 | `VICTORY_TEXTURE_BUDGET_MB` | `1500` | texture copies capped so the card stays under its budget |
 | `VICTORY_INPLACE` / `_VIEW` | `3` / `2` | title memory read in place where it is one run: about 2 GB less RAM, no GPU cost |
-| `VICTORY_WINDOW_KB` | `256` | finer windows over title memory, less copied |
+| `VICTORY_WINDOW_KB` | `64` | finer windows over title memory, less copied: in play, freezes over 1 s 10 -> 2-3 |
 | `VICTORY_WRITTEN_RANGE` | `1` | a title write drops only the copies it touches |
 | `VICTORY_CARD_BUFFERS_MB` | `1400` | more title buffers in VRAM |
 | `VICTORY_QUEUE_BATCH_MAX` / `RESIDENT_LATER` / `PROCESS_MEMORY` | `1024` / `1` / `0` | fewer lock rounds, no waits on residency, no memory walk every 5 s: CPU load 84 → 62 % |

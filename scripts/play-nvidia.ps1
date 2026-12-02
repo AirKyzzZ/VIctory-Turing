@@ -183,11 +183,13 @@ if ($ramGb -gt 0 -and $ramGb -le 16.5) {
 # Up to 24 GB of RAM and a card of 6 GB or less: without these the world load ran out of memory (RTX 2060 rig, 2026-12-01; a 20 GB RTX 3050 laptop paged with 0.2 GB free).
 $vramMb = try { [int]((& nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1).Trim()) } catch { 0 }
 if ($ramGb -gt 0 -and $ramGb -le 24.5 -and $vramMb -gt 0 -and $vramMb -le 6200) {
-    $settings.VICTORY_TEXTURE_BUDGET_MB = '1500'; $settings.VICTORY_WINDOW_KB = '256'
+    $settings.VICTORY_TEXTURE_BUDGET_MB = '1500'; $settings.VICTORY_WINDOW_KB = '64'
     $settings.VICTORY_INPLACE = '3'; $settings.VICTORY_INPLACE_VIEW = '2'
     # Port 1 left the title's buffers in the PC's memory: the card read them over the bus, 132 -> 77 ms of GPU a frame without it (T13 vs T23).
     $settings.VICTORY_PORT_CONSTANTS = '0'
     $settings.VICTORY_WRITTEN_RANGE = '1'
+    # Windows of 64 KiB, not 256: less of title memory copied around what is used. Gameplay route on the 2060: frames over 1 s
+    # 10 -> 2-3, the longest 18.7 -> 1.5-4.5 s, peak private 20.2 -> 18.5-19.6 GB (T61 vs T62, T64, 2026-12-02).
     # More title buffers on the card, fewer lock rounds, no residency waits, no 5 s memory walk: 77.1 -> 74.5 ms a frame, CPU 84 -> 62 % (T35 vs T38).
     $settings.VICTORY_CARD_BUFFERS_MB = '1400'; $settings.VICTORY_QUEUE_BATCH_MAX = '1024'
     $settings.VICTORY_RESIDENT_LATER = '1'; $settings.VICTORY_PROCESS_MEMORY = '0'
