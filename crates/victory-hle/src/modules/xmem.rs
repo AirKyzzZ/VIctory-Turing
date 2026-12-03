@@ -5545,6 +5545,21 @@ mod tests {
     #[test]
     fn a_read_by_range_waits_only_for_a_remapping_that_meets_it() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        // The range lock is the process's: other tests' changes of mapping refuse reads here.
+        if std::env::var_os("VICTORY_TEST_ALONE").is_none() {
+            let done = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                .args(["--exact", "modules::xmem::tests::a_read_by_range_waits_only_for_a_remapping_that_meets_it", "--nocapture"])
+                .env("VICTORY_TEST_ALONE", "1")
+                .output()
+                .expect("the test binary runs");
+            let said = String::from_utf8_lossy(&done.stdout);
+            assert!(
+                done.status.success() && said.contains("1 passed"),
+                "{said}{}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+            return;
+        }
         victory_gpu::set_range_lock(true);
         let mut pages = [0usize; 6];
         let mut n = 6;
